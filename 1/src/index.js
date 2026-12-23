@@ -43,13 +43,25 @@ import {
   getCurrentUser,
   getEnvAdminCredentials,
   hasPermission,
+  isExecutiveHead,
   isSuperAdmin,
   syncEnvAdminIfMatched,
 } from './lib/auth.js';
-import { deleteObject, deleteObjects, getObject, putObject } from './lib/r2-storage.js';
+import { deleteObject, deleteObjects, getDecompressedBytes, getObject, putCompressedObject, putObject } from './lib/r2-storage.js';
+import {
+  buildBroadcastEmailHtml,
+  buildContactCardFooterHtml,
+  buildReactionEmailHtml,
+  renderError403Html,
+  renderError404Html,
+  renderError500Html,
+  renderMaintenance503Html,
+} from './lib/system-pages.js';
+import { buildZipArchive } from './lib/zip.js';
 import {
   buildSimpleMime,
   decodeRfc2047,
+  enforceTimesNewRomanHtml,
   extractEmailAddress,
   htmlToPlainText,
   isValidEmail,
@@ -83,6 +95,63 @@ async function ensureBootstrapped(env) {
 
 function getClientIp(request) {
   return request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || '0.0.0.0';
+}
+
+const DEFAULT_MAINTENANCE = {
+  enabled: false,
+  title: 'Hệ thống Thư điện tử Nhà Hán Ngữ đang bảo trì nâng cấp',
+  message: 'Ban Điều hành đang tiến hành bảo trì định kỳ để nâng cao độ ổn định và bảo mật. Dữ liệu thư điện tử của bạn hoàn toàn an toàn.',
+  expectedEnd: '',
+  updatedAt: null,
+  updatedBy: null,
+};
+let nhnMaintCache = { db: null, expiresAt: 0, value: null };
+
+async function getMaintenanceConfig(env, forceRefresh = false) {
+  if (!env?.DB) return { ...DEFAULT_MAINTENANCE };
+  const now = Date.now();
+  if (!forceRefresh && nhnMaintCache.db === env.DB && nhnMaintCache.value && now < nhnMaintCache.expiresAt) {
+    return nhnMaintCache.value;
+  }
+  try {
+    const row = await env.DB.prepare("SELECT value_json FROM settings WHERE key = 'maintenance_mode' LIMIT 1").first();
+    const parsed = row?.value_json ? JSON.parse(row.value_json) : {};
+    const cfg = { ...DEFAULT_MAINTENANCE, ...parsed, enabled: Boolean(parsed?.enabled) };
+    nhnMaintCache = { db: env.DB, expiresAt: now + 8000, value: cfg };
+    return cfg;
+  } catch {
+    return { ...DEFAULT_MAINTENANCE };
+  }
+}
+
+async function saveMaintenanceConfig(env, patch = {}, actorEmail = null) {
+  const prev = await getMaintenanceConfig(env, true);
+  const next = {
+    enabled: Boolean(patch.enabled),
+    title: String(patch.title ?? prev.title).trim().slice(0, 180) || DEFAULT_MAINTENANCE.title,
+    message: String(patch.message ?? prev.message).trim().slice(0, 1200) || DEFAULT_MAINTENANCE.message,
+    expectedEnd: String(patch.expectedEnd ?? '').trim().slice(0, 120),
+    updatedAt: new Date().toISOString(),
+    updatedBy: actorEmail || prev.updatedBy || null,
+  };
+  await env.DB.prepare(
+    `INSERT INTO settings (key, value_json, updated_at) VALUES ('maintenance_mode', ?, CURRENT_TIMESTAMP)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP`
+  ).bind(JSON.stringify(next)).run();
+  nhnMaintCache = { db: env.DB, expiresAt: Date.now() + 8000, value: next };
+  return next;
+}
+
+function isStaticAssetPath(pathname) {
+  if (!pathname || pathname.startsWith('/api/')) return false;
+  return /\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|json|txt|xml|webmanifest|map)$/i.test(pathname);
+}
+
+function wantsHtmlResponse(request, pathname) {
+  if (!pathname || pathname.startsWith('/api/') || isStaticAssetPath(pathname)) return false;
+  const accept = String(request?.headers?.get('accept') || '').toLowerCase();
+  if (accept.includes('application/json') && !accept.includes('text/html')) return false;
+  return accept.includes('text/html') || accept.includes('*/*') || request?.method === 'GET';
 }
 
 async function audit(env, user, action, targetType = null, targetId = null, metadata = null, ip = '') {
@@ -676,11 +745,11 @@ async function handleApi(request, env, ctx) {
 
     const att = await env.DB.prepare('SELECT * FROM attachments WHERE id = ?').bind(attId).first();
     if (!att) return notFound('Không tìm thấy tệp đính kèm.');
-    const obj = await getObject(env, att.storage_key);
-    if (!obj) return notFound('Tệp không còn tồn tại trong kho lưu trữ.');
+    const resObj = await getDecompressedBytes(env, att.storage_key);
+    if (!resObj) return notFound('Tệp không còn tồn tại trong kho lưu trữ.');
     const safeName = sanitizeFilename(att.filename);
     return applySecurityHeaders(
-      new Response(obj.body, {
+      new Response(resObj.bytes, {
         status: 200,
         headers: {
           'Content-Type': att.content_type || 'application/octet-stream',
@@ -850,6 +919,28 @@ async function handleApi(request, env, ctx) {
       'SELECT l.id, l.name, l.color FROM labels l JOIN message_labels ml ON ml.label_id = l.id WHERE ml.message_id = ?'
     ).bind(id).all();
 
+    const { results: reactions } = await env.DB.prepare(
+      'SELECT id, reactor_email, emoji, label, sent_via_email, created_at FROM message_reactions WHERE message_id = ? ORDER BY id ASC'
+    ).bind(id).all().catch(() => ({ results: [] }));
+
+    // Ghi nhận trạng thái đã xem cho bản gửi nội bộ (Read Receipt nội bộ)
+    if (msg.direction === 'inbound' && msg.message_id_header) {
+      await env.DB.prepare(
+        "UPDATE messages SET read_receipt_at = COALESCE(read_receipt_at, CURRENT_TIMESTAMP) WHERE message_id_header = ? AND direction = 'outbound'"
+      ).bind(msg.message_id_header).run().catch(() => {});
+    }
+
+    // Gom các thư cùng chuỗi hội thoại (Thread View)
+    let threadMessages = [];
+    if (msg.thread_key) {
+      const { results: th } = await env.DB.prepare(
+        `SELECT id, direction, folder, sender, subject, preview, is_read, sent_at, received_at, created_at
+         FROM messages WHERE mailbox_id IN (${ph}) AND thread_key = ? AND id != ?
+         ORDER BY COALESCE(sent_at, received_at, created_at) ASC LIMIT 20`
+      ).bind(...mailboxIds, msg.thread_key, id).all().catch(() => ({ results: [] }));
+      threadMessages = th || [];
+    }
+
     return json({
       ok: true,
       message: {
@@ -860,6 +951,9 @@ async function handleApi(request, env, ctx) {
         text,
         attachments,
         labels: msgLabels || [],
+        reactions: reactions || [],
+        thread_messages: threadMessages,
+        zip_attachments_url: attachments.length > 0 ? `/api/messages/${id}/attachments.zip` : null,
       },
     });
   }
@@ -910,6 +1004,242 @@ async function handleApi(request, env, ctx) {
     return json({ ok: true, deleted: true });
   }
 
+  // ---- Tải tất cả tệp đính kèm của thư dưới dạng tệp nén .zip ----
+  const zipAttMatch = path.match(/^\/api\/messages\/(\d+)\/attachments\.zip$/);
+  if (zipAttMatch && method === 'GET') {
+    const id = Number(zipAttMatch[1]);
+    if (!mailboxIds.length) return notFound();
+    const ph = mailboxIds.map(() => '?').join(',');
+    const msg = await env.DB.prepare(`SELECT id, subject FROM messages WHERE id = ? AND mailbox_id IN (${ph})`).bind(id, ...mailboxIds).first();
+    if (!msg) return notFound('Không tìm thấy thư.');
+    const { results: atts } = await env.DB.prepare('SELECT id, filename, storage_key FROM attachments WHERE message_id = ?').bind(id).all();
+    if (!atts || !atts.length) return notFound('Thư này không có tệp đính kèm.');
+    const entries = [];
+    for (const a of atts) {
+      const resObj = await getDecompressedBytes(env, a.storage_key).catch(() => null);
+      if (resObj?.bytes) entries.push({ name: a.filename, bytes: resObj.bytes });
+    }
+    if (!entries.length) return notFound('Tệp đính kèm không còn trong kho lưu trữ.');
+    const zipBytes = buildZipArchive(entries);
+    return applySecurityHeaders(
+      new Response(zipBytes, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': `attachment; filename="nhahanngu-dinh-kem-${id}.zip"`,
+          'Cache-Control': 'private, no-store',
+        },
+      })
+    );
+  }
+
+  // ---- Thả cảm xúc (Reaction) & tự động gửi email phản hồi cảm xúc về đúng luồng thư ----
+  const reactMatch = path.match(/^\/api\/messages\/(\d+)\/react$/);
+  if (reactMatch && method === 'POST') {
+    const id = Number(reactMatch[1]);
+    if (!mailboxIds.length) return notFound();
+    const ph = mailboxIds.map(() => '?').join(',');
+    const msg = await env.DB.prepare(`SELECT * FROM messages WHERE id = ? AND mailbox_id IN (${ph})`).bind(id, ...mailboxIds).first();
+    if (!msg) return notFound('Không tìm thấy thư.');
+    const body = await bodyJson(request).catch(() => ({}));
+    const allowedMap = {
+      '👍': 'Đã thích',
+      '❤️': 'Yêu thích',
+      '🎉': 'Chúc mừng',
+      '🙏': 'Cảm ơn',
+      '😊': 'Vui vẻ',
+      '👏': 'Tuyệt vời',
+      '👀': 'Đã ghi nhận',
+    };
+    const emoji = String(body.emoji || '').trim();
+    if (!allowedMap[emoji]) return badRequest('Biểu tượng cảm xúc không hợp lệ.');
+    const label = allowedMap[emoji];
+    const sendEmailReply = body.send_email_reply !== false;
+
+    const existing = await env.DB.prepare(
+      'SELECT id FROM message_reactions WHERE message_id = ? AND reactor_email = ? AND emoji = ?'
+    ).bind(id, user.email, emoji).first();
+
+    let toggled = 'added';
+    let emailSent = false;
+    let emailNotice = '';
+    if (existing) {
+      await env.DB.prepare('DELETE FROM message_reactions WHERE id = ?').bind(existing.id).run();
+      toggled = 'removed';
+    } else {
+      await env.DB.prepare(
+        'INSERT INTO message_reactions (message_id, user_id, reactor_email, emoji, label, sent_via_email) VALUES (?, ?, ?, ?, ?, ?)'
+      ).bind(id, user.id, user.email, emoji, label, sendEmailReply ? 1 : 0).run();
+
+      // Gửi phản hồi cảm xúc về người gửi gốc (hỗ trợ cả nội bộ lẫn Gmail/Outlook/Sky First)
+      const targetEmail = extractEmailAddress(msg.sender);
+      if (sendEmailReply && isValidEmail(targetEmail) && targetEmail !== user.email) {
+        const reactSubj = `Re: ${String(msg.subject || '(Không có tiêu đề)').replace(/^re:\s*/i, '')} [${emoji} ${label}]`;
+        const reactHtml = buildReactionEmailHtml({
+          emoji,
+          label,
+          originalSubject: msg.subject,
+          senderName: user.display_name,
+          senderEmail: user.email,
+        });
+        const reactText = `${user.display_name} (${user.email}) vừa thả cảm xúc ${emoji} (${label}) cho thư "${msg.subject || '(Không có tiêu đề)'}".`;
+        const senderDomain = (user.email.split('@')[1] || '').toLowerCase();
+        const outboundEmail = senderDomain === brand.primaryDomain ? user.email : brand.systemFromEmail;
+        const fromHeader = `${user.display_name} <${outboundEmail}>`;
+
+        // Kiểm tra xem người nhận có phải hộp thư nội bộ không
+        const internalTarget = await env.DB.prepare(
+          'SELECT id, user_id, address FROM mailboxes WHERE lower(address) = lower(?) AND is_active = 1 LIMIT 1'
+        ).bind(targetEmail).first().catch(() => null);
+
+        if (internalTarget) {
+          const msgIdHdr = `<nhn-react-${crypto.randomUUID()}@${brand.primaryDomain}>`;
+          const mimeBytes = new TextEncoder().encode(buildSimpleMime({
+            from: fromHeader,
+            to: [targetEmail],
+            subject: reactSubj,
+            text: reactText,
+            html: reactHtml,
+            messageId: msgIdHdr,
+          }));
+          const skey = `mail/${internalTarget.id}/in/${Date.now()}-${randomToken(6)}.eml`;
+          await putObject(env, skey, mimeBytes, { contentType: 'message/rfc822' });
+          await env.DB.prepare(
+            `INSERT INTO messages (mailbox_id, direction, folder, message_id_header, thread_key, sender, recipients_json, subject, preview, storage_key, raw_size, is_read, status, received_at)
+             VALUES (?, 'inbound', 'inbox', ?, ?, ?, ?, ?, ?, ?, ?, 0, 'received', CURRENT_TIMESTAMP)`
+          ).bind(
+            internalTarget.id, msgIdHdr, msg.thread_key || msgIdHdr, user.email,
+            JSON.stringify([targetEmail]), reactSubj, makePreview(reactText), skey, mimeBytes.byteLength
+          ).run();
+          await notify(env, internalTarget.user_id, `${emoji} ${user.display_name} đã thả cảm xúc`, reactText, 'reaction');
+          emailSent = true;
+          emailNotice = 'Đã gửi phản hồi cảm xúc tới hộp thư nội bộ.';
+        } else {
+          try {
+            const extraHeaders = msg.message_id_header ? { 'In-Reply-To': msg.message_id_header, References: msg.message_id_header } : {};
+            const res = await sendViaResend(env, {
+              from: fromHeader,
+              to: [targetEmail],
+              subject: reactSubj,
+              html: reactHtml,
+              text: reactText,
+              replyTo: user.email,
+              headers: extraHeaders,
+            });
+            emailSent = Boolean(res?.ok);
+            emailNotice = emailSent ? 'Đã gửi email phản hồi cảm xúc về đúng luồng thư người gửi.' : (res?.error || 'Không gửi được email phản hồi.');
+          } catch (re) {
+            emailNotice = re?.message || 'Không gửi được email phản hồi.';
+          }
+        }
+      }
+    }
+
+    const { results: reactions } = await env.DB.prepare(
+      'SELECT id, reactor_email, emoji, label, sent_via_email, created_at FROM message_reactions WHERE message_id = ? ORDER BY id ASC'
+    ).bind(id).all();
+    return json({ ok: true, toggled, email_sent: emailSent, notice: emailNotice, reactions: reactions || [] });
+  }
+
+  // ---- Thiết lập / Cập nhật Thông tin liên hệ (Đăng nhập lần đầu + Chân thư) ----
+  if (path === '/api/profile/contact' && method === 'GET') {
+    return json({
+      ok: true,
+      contact: {
+        display_name: user.display_name,
+        contact_phone: user.contact_phone || '',
+        contact_recovery_email: user.contact_recovery_email || '',
+        contact_zalo: user.contact_zalo || '',
+        contact_address: user.contact_address || '',
+        contact_note: user.contact_note || '',
+        include_contact_footer: user.include_contact_footer,
+        onboarding_completed: user.onboarding_completed,
+      },
+    });
+  }
+  if (path === '/api/profile/contact' && method === 'PUT') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const displayName = String(body.display_name || user.display_name || '').trim().slice(0, 120) || user.display_name;
+    const phone = String(body.contact_phone || '').trim().slice(0, 40);
+    const recovery = String(body.contact_recovery_email || '').trim().slice(0, 120);
+    const zalo = String(body.contact_zalo || '').trim().slice(0, 80);
+    const address = String(body.contact_address || '').trim().slice(0, 200);
+    const note = String(body.contact_note || '').trim().slice(0, 240);
+    const includeFooter = body.include_contact_footer === false ? 0 : 1;
+
+    await env.DB.prepare(
+      `UPDATE users
+       SET display_name = ?, contact_phone = ?, contact_recovery_email = ?, contact_zalo = ?,
+           contact_address = ?, contact_note = ?, include_contact_footer = ?, onboarding_completed = 1,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
+    ).bind(displayName, phone, recovery, zalo, address, note, includeFooter, user.id).run();
+    await env.DB.prepare('UPDATE mailboxes SET display_name = ? WHERE user_id = ? AND is_primary = 1').bind(displayName, user.id).run().catch(() => {});
+
+    // Tùy chọn đổi mật khẩu ngay ở lần đăng nhập đầu tiên
+    if (body.new_password && String(body.new_password).length >= 8) {
+      const { salt, hash, iterations } = await hashPassword(String(body.new_password));
+      await env.DB.prepare(
+        'UPDATE users SET password_salt = ?, password_hash = ?, password_iterations = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+      ).bind(salt, hash, iterations, user.id).run();
+    }
+
+    await audit(env, user, 'profile.contact.updated', 'user', user.id, { includeFooter, onboarding: true }, ip);
+    return json({ ok: true });
+  }
+
+  // ---- Quản lý & Giải phóng dung lượng hộp thư ----
+  if (path === '/api/storage/summary' && method === 'GET') {
+    const usedBytes = await getStorageUsageBytes(env, user.id);
+    let heavyMessages = [];
+    let trashCount = 0;
+    if (mailboxIds.length) {
+      const ph = mailboxIds.map(() => '?').join(',');
+      const { results: heavy } = await env.DB.prepare(
+        `SELECT m.id, m.subject, m.sender, m.folder, m.raw_size, m.created_at,
+                COALESCE((SELECT SUM(a.size) FROM attachments a WHERE a.message_id = m.id), 0) AS att_size,
+                (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS att_count
+         FROM messages m
+         WHERE m.mailbox_id IN (${ph})
+         ORDER BY (m.raw_size + att_size) DESC LIMIT 12`
+      ).bind(...mailboxIds).all().catch(() => ({ results: [] }));
+      heavyMessages = heavy || [];
+      const tr = await env.DB.prepare(
+        `SELECT COUNT(*) AS c FROM messages WHERE mailbox_id IN (${ph}) AND folder IN ('trash','spam')`
+      ).bind(...mailboxIds).first().catch(() => ({ c: 0 }));
+      trashCount = Number(tr?.c || 0);
+    }
+    return json({
+      ok: true,
+      used_bytes: usedBytes,
+      quota_bytes: user.quota_bytes,
+      trash_spam_count: trashCount,
+      heavy_messages: heavyMessages,
+    });
+  }
+  if (path === '/api/storage/cleanup' && method === 'POST') {
+    if (!mailboxIds.length) return json({ ok: true, deleted_messages: 0, freed_bytes: 0 });
+    const ph = mailboxIds.map(() => '?').join(',');
+    const { results: targets } = await env.DB.prepare(
+      `SELECT id, storage_key, raw_size FROM messages WHERE mailbox_id IN (${ph}) AND folder IN ('trash','spam')`
+    ).bind(...mailboxIds).all();
+    const keys = [];
+    let freed = 0;
+    for (const m of targets || []) {
+      if (m.storage_key) keys.push(m.storage_key);
+      freed += Number(m.raw_size || 0);
+      const { results: atts } = await env.DB.prepare('SELECT storage_key, size FROM attachments WHERE message_id = ?').bind(m.id).all();
+      for (const a of atts || []) {
+        if (a.storage_key) keys.push(a.storage_key);
+        freed += Number(a.size || 0);
+      }
+      await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(m.id).run();
+    }
+    if (keys.length) await deleteObjects(env, keys);
+    await audit(env, user, 'storage.cleanup', 'mailbox', user.id, { deleted: (targets || []).length, freed }, ip);
+    return json({ ok: true, deleted_messages: (targets || []).length, freed_bytes: freed });
+  }
+
   // ---- Gửi thư mới (Outbound qua Resend + nội bộ trực tiếp + lưu R2) ----
   if (path === '/api/messages/send' && method === 'POST') {
     if (!primaryMailbox) return badRequest('Tài khoản chưa được cấp hộp thư gửi.');
@@ -922,11 +1252,20 @@ async function handleApi(request, env, ctx) {
     if (!to.length) return badRequest('Vui lòng nhập ít nhất một địa chỉ người nhận hợp lệ.');
 
     const subject = String(body.subject || '').trim() || '(Không có tiêu đề)';
-    const rawHtml = body.html ? sanitizeEmailHtml(body.html) : plainTextToHtml(body.text || '');
+    const wantContactFooter = body.include_contact_footer === undefined ? Boolean(user.include_contact_footer) : Boolean(body.include_contact_footer);
+    const contactFooterHtml = wantContactFooter ? buildContactCardFooterHtml(user) : '';
+    const baseHtml = body.html ? sanitizeEmailHtml(body.html) : plainTextToHtml(body.text || '');
+    const combinedHtml = contactFooterHtml ? `${baseHtml}${contactFooterHtml}` : baseHtml;
+    const rawHtml = enforceTimesNewRomanHtml(combinedHtml);
     const textBody = String(body.text || '').trim() || htmlToPlainText(rawHtml);
 
     const fromMb = mailboxes.find(m => m.id === Number(body.mailbox_id)) || primaryMailbox;
-    const fromHeader = `${fromMb.display_name || user.display_name} <${fromMb.address}>`;
+    const senderDomain = (fromMb.address.split('@')[1] || '').toLowerCase();
+    const verifiedDom = senderDomain
+      ? await env.DB.prepare('SELECT id FROM managed_domains WHERE lower(domain) = lower(?) AND is_active = 1 LIMIT 1').bind(senderDomain).first().catch(() => null)
+      : null;
+    const outboundEmail = verifiedDom || senderDomain === brand.primaryDomain ? fromMb.address : brand.systemFromEmail;
+    const fromHeader = `${fromMb.display_name || user.display_name} <${outboundEmail}>`;
 
     // Kiểm tra đính kèm
     const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
@@ -995,13 +1334,13 @@ async function handleApi(request, env, ctx) {
     for (const att of preparedAtts) {
       const attKey = `att/${fromMb.id}/${sentMessageId}/${randomToken(8)}-${att.filename}`;
       const digest = await sha256Hex(att.bytes);
-      await putObject(env, attKey, att.bytes, {
+      const storedAtt = await putCompressedObject(env, attKey, att.bytes, {
         contentType: att.contentType,
         contentDisposition: `attachment; filename="${att.filename}"`,
       });
       await env.DB.prepare(
         'INSERT INTO attachments (message_id, filename, content_type, size, storage_key, sha256) VALUES (?, ?, ?, ?, ?, ?)'
-      ).bind(sentMessageId, att.filename, att.contentType, att.bytes.byteLength, attKey, digest).run();
+      ).bind(sentMessageId, att.filename, att.contentType, storedAtt.storedSize, attKey, digest).run();
     }
 
     // Giao thư nội bộ trực tiếp cho người nhận có hộp thư cùng hệ thống
@@ -1057,7 +1396,7 @@ async function handleApi(request, env, ctx) {
       const extTo = to.filter(r => externalRecipients.includes(r));
       const extCc = cc.filter(r => externalRecipients.includes(r));
       const extBcc = bcc.filter(r => externalRecipients.includes(r));
-      const resendTo = extTo.length ? extTo : (extCc.length ? extCc : [fromMb.address]);
+      const resendTo = extTo.length ? extTo : (extCc.length ? extCc : [outboundEmail]);
       const resendCc = extTo.length ? extCc : [];
       const resendBcc = extBcc;
       const sendRes = await sendViaResend(env, {
@@ -1488,14 +1827,15 @@ async function handleApi(request, env, ctx) {
   // KHU VỰC QUẢN TRỊ (/api/admin/*) — PHÂN QUYỀN THEO BAN & CHỨC VỤ
   // ============================================================================
   if (path.startsWith('/api/admin/')) {
-    if (!canAccessAdminPortal(user)) return forbidden('Chỉ Ban Điều hành hoặc cấp quản lý Ban mới được truy cập.');
+    if (!canAccessAdminPortal(user)) return forbidden('Chỉ Quản trị cao nhất hoặc Trưởng ban Ban Điều hành mới có quyền truy cập khu vực quản trị và tạo tài khoản.');
     const superFlag = isSuperAdmin(user);
+    const fullAdminAccess = superFlag || isExecutiveHead(user);
 
     // ---- Tổng quan quản trị ----
     if (path === '/api/admin/overview' && method === 'GET') {
       const { results: departments } = await env.DB.prepare('SELECT * FROM departments ORDER BY sort_order ASC, id ASC').all();
       const { results: positions } = await env.DB.prepare('SELECT * FROM department_positions ORDER BY level_rank DESC').all();
-      const userCount = superFlag
+      const userCount = fullAdminAccess
         ? await env.DB.prepare('SELECT COUNT(*) AS c FROM users').first()
         : await env.DB.prepare('SELECT COUNT(*) AS c FROM users WHERE department_code = ?').bind(user.department_code).first();
       const msgCount = await env.DB.prepare('SELECT COUNT(*) AS c FROM messages').first();
@@ -1506,7 +1846,7 @@ async function handleApi(request, env, ctx) {
 
       return json({
         ok: true,
-        scope: superFlag ? 'all' : user.department_code,
+        scope: fullAdminAccess ? 'all' : user.department_code,
         stats: {
           users: Number(userCount?.c || 0),
           messages: Number(msgCount?.c || 0),
@@ -1562,7 +1902,7 @@ async function handleApi(request, env, ctx) {
         LEFT JOIN departments d ON d.code = u.department_code
         LEFT JOIN department_positions p ON p.code = u.position_code`;
       const params = [];
-      if (!superFlag) {
+      if (!fullAdminAccess) {
         query += ' WHERE u.department_code = ?';
         params.push(user.department_code);
       } else if (deptFilter) {
@@ -1586,11 +1926,11 @@ async function handleApi(request, env, ctx) {
       if (!isValidEmail(email) || !displayName || password.length < 8) {
         return badRequest('Vui lòng nhập email hợp lệ, họ tên và mật khẩu tối thiểu 8 ký tự.');
       }
-      const departmentCode = superFlag ? String(body.department_code || 'ban_chuyen_mon') : user.department_code;
+      const departmentCode = fullAdminAccess ? String(body.department_code || 'ban_chuyen_mon') : user.department_code;
       const positionCode = String(body.position_code || 'thanh_vien');
       const posRow = await env.DB.prepare('SELECT code, level_rank FROM department_positions WHERE code = ?').bind(positionCode).first();
       if (!posRow) return badRequest('Chức vụ không tồn tại trong hệ thống.');
-      if (!superFlag && Number(posRow.level_rank || 0) >= Number(user.level_rank || 0)) {
+      if (!fullAdminAccess && Number(posRow.level_rank || 0) >= Number(user.level_rank || 0)) {
         return forbidden('Không thể gán chức vụ ngang bằng hoặc cao hơn chức vụ hiện tại của bạn.');
       }
       const role = superFlag && ['member', 'admin'].includes(body.role) ? body.role : 'member';
@@ -1784,6 +2124,100 @@ async function handleApi(request, env, ctx) {
         })
       );
     }
+    // ---- Chế độ Bảo trì Hệ thống & Gửi Email Thông báo Hàng loạt ----
+    if (path === '/api/admin/maintenance' && method === 'GET') {
+      const maintenance = await getMaintenanceConfig(env, true);
+      const activeUsers = await env.DB.prepare("SELECT COUNT(*) AS c FROM users WHERE status = 'active'").first().catch(() => ({ c: 0 }));
+      return json({ ok: true, maintenance, stats: { active_users: Number(activeUsers?.c || 0) } });
+    }
+    if (path === '/api/admin/maintenance' && method === 'PUT') {
+      const body = await bodyJson(request).catch(() => ({}));
+      const maintenance = await saveMaintenanceConfig(env, {
+        enabled: Boolean(body.enabled),
+        title: body.title,
+        message: body.message,
+        expectedEnd: body.expectedEnd,
+      }, user.email);
+      await audit(env, user, 'admin.maintenance.updated', 'system', 'maintenance', { enabled: maintenance.enabled, expectedEnd: maintenance.expectedEnd }, ip);
+      return json({ ok: true, maintenance });
+    }
+    if (path === '/api/admin/maintenance/preview' && method === 'GET') {
+      const maintenance = await getMaintenanceConfig(env, true);
+      return applySecurityHeaders(new Response(renderMaintenance503Html(maintenance), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+      }));
+    }
+    if (path === '/api/admin/maintenance/notify' && method === 'POST') {
+      const body = await bodyJson(request).catch(() => ({}));
+      const scope = String(body.scope || 'all').trim().toLowerCase();
+      const category = ['maintenance', 'security', 'announcement'].includes(String(body.category || '')) ? String(body.category) : 'maintenance';
+      const subject = String(body.subject || '').trim().slice(0, 200);
+      const message = String(body.message || '').trim().slice(0, 6000);
+      const expectedEnd = String(body.expectedEnd || '').trim().slice(0, 120);
+      const alsoNotifyInApp = body.also_notify_in_app !== false;
+      if (!subject || !message) return badRequest('Vui lòng nhập đầy đủ tiêu đề và nội dung thông báo.');
+
+      let targetUsers = [];
+      let recipients = [];
+      if (scope === 'custom') {
+        recipients = parseRecipientList(body.custom_emails || '');
+        const { results: allU } = await env.DB.prepare("SELECT id, email, display_name FROM users WHERE status = 'active'").all().catch(() => ({ results: [] }));
+        const rSet = new Set(recipients);
+        targetUsers = (allU || []).filter(x => rSet.has(normalizeEmail(x.email)));
+      } else if (scope.startsWith('dept:')) {
+        const dCode = scope.slice(5);
+        const { results } = await env.DB.prepare("SELECT id, email, display_name FROM users WHERE status = 'active' AND department_code = ?").bind(dCode).all().catch(() => ({ results: [] }));
+        targetUsers = results || [];
+        recipients = targetUsers.map(x => normalizeEmail(x.email)).filter(isValidEmail);
+      } else {
+        const { results } = await env.DB.prepare("SELECT id, email, display_name FROM users WHERE status = 'active'").all().catch(() => ({ results: [] }));
+        targetUsers = results || [];
+        recipients = targetUsers.map(x => normalizeEmail(x.email)).filter(isValidEmail);
+      }
+      recipients = [...new Set(recipients)];
+      if (!recipients.length) return badRequest('Không tìm thấy địa chỉ email người nhận hợp lệ.');
+
+      let inAppNotified = 0;
+      if (alsoNotifyInApp && targetUsers.length) {
+        const previewText = (expectedEnd ? `[Dự kiến hoàn tất: ${expectedEnd}] ` : '') + message.slice(0, 320);
+        for (const tu of targetUsers) {
+          await notify(env, tu.id, subject, previewText, 'system');
+          inAppNotified++;
+        }
+      }
+
+      const html = buildBroadcastEmailHtml({ subject, title: subject, message, expectedEnd, category });
+      const text = `${subject}\n\n${message}${expectedEnd ? `\n\nThời gian dự kiến hoàn tất: ${expectedEnd}` : ''}\n\nNhà Hán Ngữ · Đơn vị thuộc Hệ sinh thái Sky First`;
+      const fromHeader = `Nhà Hán Ngữ <${brand.systemFromEmail}>`;
+
+      let sent = 0, failed = 0, providerError = '';
+      const CHUNK = 25;
+      for (let i = 0; i < recipients.length; i += CHUNK) {
+        const chunk = recipients.slice(i, i + CHUNK);
+        try {
+          const res = await sendViaResend(env, {
+            from: fromHeader,
+            to: chunk.length === 1 ? chunk : [brand.systemFromEmail],
+            bcc: chunk.length === 1 ? [] : chunk,
+            subject,
+            html,
+            text,
+            replyTo: user.email,
+          });
+          if (res?.ok) sent += chunk.length;
+          else {
+            failed += chunk.length;
+            if (!providerError) providerError = res?.error || 'Lỗi gửi email qua Resend.';
+          }
+        } catch (err) {
+          failed += chunk.length;
+          if (!providerError) providerError = err?.message || 'Lỗi gửi email.';
+        }
+      }
+      await audit(env, user, 'admin.maintenance.notify', 'system', 'broadcast', { scope, category, subject, total: recipients.length, sent, failed, inAppNotified }, ip);
+      return json({ ok: true, total: recipients.length, sent, failed, in_app_notified: inAppNotified, provider_error: providerError || null });
+    }
   }
 
   return notFound('Không tìm thấy API yêu cầu.');
@@ -1792,48 +2226,131 @@ async function handleApi(request, env, ctx) {
 // ============================================================================
 // WORKER EXPORT
 // ============================================================================
+const NHN_SPA_PATHS = new Set(['/', '/mail', '/inbox', '/sent', '/drafts', '/archive', '/spam', '/trash', '/contacts', '/settings', '/login', '/admin', '/admin/']);
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
-
-    // Chuyển hướng 302 trực tiếp /verified và /verified/* về cổng xác minh chính Sky First
-    if (path === '/verified' || path.startsWith('/verified/')) {
-      return redirectToVerifiedHub(request, env);
-    }
-
-    if (path.startsWith('/api/')) {
-      try {
-        return await handleApi(request, env, ctx);
-      } catch (err) {
-        console.error('API_ERROR', path, err?.message || err);
-        const msg = err?.message === 'MISSING_D1_BINDING'
-          ? 'Chưa gắn kết nối cơ sở dữ liệu (binding DB) trên máy chủ.'
-          : 'Hệ thống gặp sự cố tạm thời. Vui lòng thử lại.';
-        return json({ ok: false, error: msg }, 500);
+    try {
+      // Chuyển hướng 302 trực tiếp /verified và /verified/* về cổng xác minh chính Sky First
+      if (path === '/verified' || path.startsWith('/verified/')) {
+        return redirectToVerifiedHub(request, env);
       }
-    }
 
-    // Phục vụ tài nguyên tĩnh hoặc SPA index.html
-    if (env.ASSETS) {
-      if (path === '/sw.js') {
+      // Tài nguyên tĩnh (CSS, JS, logo, favicon, sw.js) phục vụ thẳng, không bị chặn bởi bảo trì hay D1
+      if (path === '/sw.js' && env.ASSETS) {
         const swRes = await env.ASSETS.fetch(request);
         const headers = new Headers(swRes.headers);
         headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
         return applySecurityHeaders(new Response(swRes.body, { status: swRes.status, headers }));
       }
-      const assetRes = await env.ASSETS.fetch(request);
-      if (assetRes.status !== 404) return applySecurityHeaders(assetRes);
-      const spaRes = await env.ASSETS.fetch(new Request(new URL('/index.html', request.url), request));
-      return applySecurityHeaders(spaRes);
-    }
+      if (isStaticAssetPath(path) && env.ASSETS) {
+        const staticRes = await env.ASSETS.fetch(request);
+        if (staticRes.status !== 404) return applySecurityHeaders(staticRes);
+      }
 
-    return applySecurityHeaders(
-      new Response(
-        `<!doctype html><html lang="vi"><meta charset="utf-8"><title>${escapeHtml(BRAND.fullTitle)}</title><body><h1>${escapeHtml(BRAND.fullTitle)}</h1><p>${escapeHtml(BRAND.affiliation)}</p></body></html>`,
-        { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
-      )
-    );
+      // Chế độ Bảo trì Hệ thống (HTTP 503) — Super Admin & Trưởng ban Ban Điều hành vẫn đi qua bình thường
+      if (env.DB) {
+        await ensureDatabaseSchema(env.DB).catch(() => {});
+        const maint = await getMaintenanceConfig(env);
+        if (maint?.enabled) {
+          const isBypass = (
+            path === '/api/health' ||
+            path === '/api/verified-feed' ||
+            path.startsWith('/api/auth/') ||
+            path.startsWith('/api/admin/') ||
+            path === '/login' ||
+            path === '/admin' ||
+            path === '/admin/'
+          );
+          if (!isBypass) {
+            const u = await getCurrentUser(request, env).catch(() => null);
+            if (!canAccessAdminPortal(u)) {
+              if (path.startsWith('/api/')) {
+                return applySecurityHeaders(new Response(JSON.stringify({
+                  ok: false,
+                  maintenance: true,
+                  code: 'SYSTEM_MAINTENANCE',
+                  error: maint.title,
+                  message: maint.message,
+                  expectedEnd: maint.expectedEnd || '',
+                }), { status: 503, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': '300', 'Cache-Control': 'no-store' } }));
+              }
+              return applySecurityHeaders(new Response(renderMaintenance503Html(maint), {
+                status: 503,
+                headers: { 'Content-Type': 'text/html; charset=utf-8', 'Retry-After': '300', 'Cache-Control': 'no-store' },
+              }));
+            }
+          }
+        }
+      }
+
+      if (path.startsWith('/api/')) {
+        try {
+          return await handleApi(request, env, ctx);
+        } catch (err) {
+          const refId = 'NHN-' + Date.now().toString(36).toUpperCase();
+          console.error('API_ERROR', { refId, path, message: err?.message || err });
+          const msg = err?.message === 'MISSING_D1_BINDING'
+            ? 'Chưa gắn kết nối cơ sở dữ liệu (binding DB) trên máy chủ.'
+            : 'Hệ thống gặp sự cố tạm thời. Vui lòng thử lại.';
+          return json({ ok: false, error: msg, code: 'APP_REQUEST_FAILED', refId }, 500);
+        }
+      }
+
+      // Chặn trực tiếp /admin bằng trang 403 chuẩn Nhà Hán Ngữ nếu người dùng đã đăng nhập nhưng không có quyền
+      if ((path === '/admin' || path === '/admin/') && env.DB) {
+        const u = await getCurrentUser(request, env).catch(() => null);
+        if (u && !canAccessAdminPortal(u)) {
+          return applySecurityHeaders(new Response(renderError403Html({ path }), {
+            status: 403,
+            headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+          }));
+        }
+      }
+
+      // Phục vụ tài nguyên tĩnh hoặc SPA cho các tuyến hợp lệ; tuyến không tồn tại trả trang 404 chuẩn thương hiệu
+      if (env.ASSETS) {
+        const assetRes = await env.ASSETS.fetch(request);
+        if (assetRes.status !== 404) return applySecurityHeaders(assetRes);
+        if (NHN_SPA_PATHS.has(path)) {
+          const spaRes = await env.ASSETS.fetch(new Request(new URL('/index.html', request.url), request));
+          return applySecurityHeaders(spaRes);
+        }
+        if (wantsHtmlResponse(request, path)) {
+          return applySecurityHeaders(new Response(renderError404Html({ path }), {
+            status: 404,
+            headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+          }));
+        }
+        return applySecurityHeaders(new Response('Not Found', { status: 404 }));
+      }
+
+      if (!NHN_SPA_PATHS.has(path) && wantsHtmlResponse(request, path)) {
+        return applySecurityHeaders(new Response(renderError404Html({ path }), {
+          status: 404,
+          headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+        }));
+      }
+
+      return applySecurityHeaders(
+        new Response(
+          `<!doctype html><html lang="vi"><meta charset="utf-8"><title>${escapeHtml(BRAND.fullTitle)}</title><body><h1>${escapeHtml(BRAND.fullTitle)}</h1><p>${escapeHtml(BRAND.affiliation)}</p></body></html>`,
+          { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+        )
+      );
+    } catch (err) {
+      const refId = 'NHN-' + Date.now().toString(36).toUpperCase();
+      console.error('WORKER_ERROR', { refId, path, message: err?.message || err });
+      if (wantsHtmlResponse(request, path)) {
+        return applySecurityHeaders(new Response(renderError500Html({ refId, path }), {
+          status: 500,
+          headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+        }));
+      }
+      return json({ ok: false, error: 'Hệ thống gặp sự cố tạm thời. Vui lòng thử lại.', code: 'APP_REQUEST_FAILED', refId }, 500);
+    }
   },
 
   async email(message, env, ctx) {

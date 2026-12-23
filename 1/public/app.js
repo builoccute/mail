@@ -57,7 +57,86 @@ const state = {
   adminEditUser: null,
   mfaChallenge: null,
   drawerOpen: false,
+  adminMaintenance: null,
+  storageSummary: null,
+  onboardingDismissed: false,
+  reactSendEmail: true,
 };
+let composeAutoSaveTimer = null;
+let undoSendTimer = null;
+
+function cleanPastedHtml(raw) {
+  let html = String(raw || '');
+  html = html.replace(/<!--\[if[\s\S]*?<!\[endif\]-->/gi, '');
+  html = html.replace(/<!--StartFragment-->|<!--EndFragment-->/gi, '');
+  html = html.replace(/<\s*(script|iframe|object|embed|meta|link|base)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '');
+  html = html.replace(/<\s*(script|iframe|object|embed|meta|link|base)[^>]*\/?>/gi, '');
+  html = html.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  html = html.replace(/\b(href|src)\s*=\s*(["'])\s*(?:javascript|vbscript):[^"']*\2/gi, '$1="#"');
+  return html;
+}
+
+async function compressImageFile(file) {
+  if (!file || !/^image\/(jpeg|png|webp)$/i.test(file.type) || file.size < 350 * 1024) {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    return { filename: file.name, contentType: file.type || 'application/octet-stream', bytes: buf, compressed: false };
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    const maxDim = 1800;
+    let w = bitmap.width, h = bitmap.height;
+    if (w > maxDim || h > maxDim) {
+      const ratio = Math.min(maxDim / w, maxDim / h);
+      w = Math.round(w * ratio);
+      h = Math.round(h * ratio);
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    const outType = file.type === 'image/png' ? 'image/jpeg' : file.type;
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, outType, 0.78));
+    if (blob && blob.size < file.size * 0.9) {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const outName = outType === 'image/jpeg' && /\.png$/i.test(file.name) ? file.name.replace(/\.png$/i, '.jpg') : file.name;
+      return { filename: outName, contentType: outType, bytes, compressed: true, savedBytes: file.size - blob.size };
+    }
+  } catch {}
+  const buf = new Uint8Array(await file.arrayBuffer());
+  return { filename: file.name, contentType: file.type || 'application/octet-stream', bytes: buf, compressed: false };
+}
+
+function bytesToBase64(buf) {
+  let bin = '';
+  for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+function printMessageTimesNewRoman(msg) {
+  if (!msg) return;
+  const w = window.open('', '_blank', 'width=860,height=720');
+  if (!w) { toast('Trình duyệt đang chặn cửa sổ bật lên để in.', 'err'); return; }
+  w.document.write(`<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>${esc(msg.subject)}</title><style>
+    body{font-family:'Times New Roman',Times,serif;color:#1F1B18;margin:28px;line-height:1.6;font-size:13pt;}
+    .hd{border-bottom:2px solid #8B1E1E;padding-bottom:10px;margin-bottom:16px;}
+    .hd h1{margin:0 0 6px;font-size:16pt;color:#8B1E1E;}
+    .meta{font-size:11.5pt;color:#4A423B;margin-bottom:14px;}
+    .cnt{font-family:'Times New Roman',Times,serif;}
+    @media print{.no-print{display:none;}}
+  </style></head><body>
+    <div class="hd"><div><strong>NHÀ HÁN NGỮ</strong> · Đơn vị thuộc Hệ sinh thái Sky First</div><h1>${esc(msg.subject)}</h1></div>
+    <div class="meta">
+      <div><strong>Từ:</strong> ${esc(msg.sender)}</div>
+      <div><strong>Tới:</strong> ${esc((msg.recipients || []).join(', '))}</div>
+      ${msg.cc?.length ? `<div><strong>Cc:</strong> ${esc(msg.cc.join(', '))}</div>` : ''}
+      <div><strong>Thời gian:</strong> ${fmtDate(msg.received_at || msg.sent_at || msg.created_at)}</div>
+    </div>
+    <div class="cnt">${msg.html || esc(msg.text || '')}</div>
+    <script>window.onload=function(){window.print();};<\/script>
+  </body></html>`);
+  w.document.close();
+}
 
 const PERM_LABELS = {
   'mail.use': 'Sử dụng hộp thư',
@@ -266,14 +345,16 @@ async function loadTemplates() {
 }
 
 async function loadSettings() {
-  const [sigs, ar, rules] = await Promise.all([
+  const [sigs, ar, rules, stor] = await Promise.all([
     api('/api/signatures'),
     api('/api/auto-reply'),
     api('/api/rules'),
+    api('/api/storage/summary').catch(() => null),
   ]);
   state.signatures = sigs.signatures || [];
   state.autoReply = ar.config || null;
   state.rules = rules.rules || [];
+  state.storageSummary = stor;
 }
 
 async function loadAdminData() {
@@ -287,8 +368,12 @@ async function loadAdminData() {
   state.adminUsers = us.users || [];
   state.adminDomains = doms.domains || [];
   try {
-    const lg = await api('/api/admin/audit?limit=120');
+    const [lg, mt] = await Promise.all([
+      api('/api/admin/audit?limit=120'),
+      api('/api/admin/maintenance').catch(() => null),
+    ]);
     state.adminLogs = lg.logs || [];
+    state.adminMaintenance = mt;
   } catch {
     state.adminLogs = [];
   }
@@ -313,6 +398,11 @@ async function openCompose(preset = {}) {
     subject: preset.subject || '',
     html,
     attachments: [],
+    htmlMode: false,
+    compressImages: true,
+    includeContactFooter: state.user?.include_contact_footer !== false,
+    showCcBcc: Boolean(preset.cc || preset.bcc),
+    autoSaveStatus: '',
   };
   render();
 }
@@ -485,6 +575,7 @@ function renderMailView() {
           <button class="btn btn-sm btn-outline" id="btn-archive">Lưu trữ</button>
           ${msg.folder !== 'spam' ? '<button class="btn btn-sm btn-outline" id="btn-spam">Báo thư rác</button>' : ''}
           ${msg.direction === 'outbound' && !msg.recalled_at ? `<button class="btn btn-sm btn-outline" id="btn-recall">${ICONS.undo} Thu hồi thư</button>` : ''}
+          <button class="btn btn-sm btn-outline" id="btn-print-msg">In / Lưu PDF</button>
           <button class="btn btn-sm btn-danger" id="btn-delete">${msg.folder === 'trash' ? 'Xóa vĩnh viễn' : 'Chuyển thùng rác'}</button>
         </div>
         <h2 class="reader-subj">${esc(msg.subject)}</h2>
@@ -503,18 +594,43 @@ function renderMailView() {
           <div><strong>Từ:</strong> ${esc(msg.sender)}</div>
           <div><strong>Tới:</strong> ${esc((msg.recipients || []).join(', '))}</div>
           ${msg.cc?.length ? `<div><strong>Cc:</strong> ${esc(msg.cc.join(', '))}</div>` : ''}
-          <div><strong>Thời gian:</strong> ${fmtDate(msg.received_at || msg.sent_at || msg.created_at)} · <span class="badge">${esc(labelStatus(msg.status))}</span></div>
+          <div><strong>Thời gian:</strong> ${fmtDate(msg.received_at || msg.sent_at || msg.created_at)} · <span class="badge">${esc(labelStatus(msg.status))}</span>${msg.read_receipt_at ? ` · <span class="badge badge-ok">Đã xem lúc ${fmtDate(msg.read_receipt_at)}</span>` : ''}</div>
           ${msg.recalled_at ? `<div class="badge badge-err" style="width:fit-content;margin-top:4px;">Đã thu hồi lúc ${fmtDate(msg.recalled_at)}</div>` : ''}
+        </div>
+        <div class="reaction-bar">
+          <span style="font-size:12.5px;font-weight:700;color:var(--muted);margin-right:4px;">Thả cảm xúc:</span>
+          ${['👍', '❤️', '🎉', '🙏', '😊', '👏', '👀'].map(em => {
+            const list = (msg.reactions || []).filter(r => r.emoji === em);
+            const mine = list.some(r => r.reactor_email === state.user?.email);
+            return `<button type="button" class="reaction-btn ${mine ? 'mine' : ''}" data-react-emoji="${em}" title="Thả cảm xúc ${em}">${em}${list.length ? ` <span>${list.length}</span>` : ''}</button>`;
+          }).join('')}
+          <label style="margin-left:auto;display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;">
+            <input type="checkbox" id="chk-react-email" ${state.reactSendEmail ? 'checked' : ''}> Gửi email phản hồi cảm xúc về người gửi
+          </label>
         </div>
         <iframe class="reader-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="Nội dung thư" srcdoc="${esc(buildSandboxedDoc(msg.html || ''))}"></iframe>
         ${
           msg.attachments?.length
             ? `<div class="att-list">
+                ${msg.attachments.length >= 1 && msg.zip_attachments_url ? `<a class="btn btn-sm btn-primary" href="${esc(msg.zip_attachments_url)}" target="_blank" rel="noopener">${ICONS.download} Tải tất cả (.zip)</a>` : ''}
                 ${msg.attachments
                   .map(
                     a => `<a class="att-chip" href="${esc(a.download_url)}" target="_blank" rel="noopener">${ICONS.paperclip} ${esc(a.filename)} (${fmtBytes(a.size)})</a>`
                   )
                   .join('')}
+              </div>`
+            : ''
+        }
+        ${
+          msg.thread_messages?.length
+            ? `<div class="thread-box">
+                <strong style="font-size:13px;color:var(--muted);">Chuỗi hội thoại cùng chủ đề (${msg.thread_messages.length} thư khác)</strong>
+                ${msg.thread_messages.map(tm => `
+                  <div class="thread-item" data-thread-id="${tm.id}">
+                    <div><strong>${esc(tm.sender)}</strong> — ${esc(tm.preview || tm.subject)}</div>
+                    <span style="font-size:11.5px;color:var(--muted);white-space:nowrap;">${fmtDate(tm.received_at || tm.sent_at || tm.created_at)}</span>
+                  </div>
+                `).join('')}
               </div>`
             : ''
         }
@@ -627,7 +743,62 @@ function renderSettingsView() {
   return `
     <div class="panel-scroll">
       <div class="panel-head">
-        <h2>Cài đặt tài khoản &amp; Bảo mật</h2>
+        <h2>Cài đặt tài khoản, Liên hệ &amp; Dung lượng</h2>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Thông tin liên hệ &amp; Chân thư tự động</h3>
+          <p style="color:var(--muted);font-size:13px;margin-top:0;">Thông tin này có thể tự động đính kèm cuối mỗi thư gửi đi bằng font <strong>Times New Roman</strong>. Bạn có thể tắt/bỏ bất cứ lúc nào.</p>
+          <form id="contact-profile-form">
+            <div class="grid-2">
+              <div class="field"><label>Họ và tên hiển thị</label><input class="input" name="display_name" value="${esc(state.user.display_name || '')}" required></div>
+              <div class="field"><label>Số điện thoại</label><input class="input" name="contact_phone" value="${esc(state.user.contact_phone || '')}" placeholder="09xx xxx xxx"></div>
+            </div>
+            <div class="grid-2">
+              <div class="field"><label>Zalo / Kênh liên hệ</label><input class="input" name="contact_zalo" value="${esc(state.user.contact_zalo || '')}" placeholder="Zalo / Telegram / Facebook"></div>
+              <div class="field"><label>Email liên hệ dự phòng</label><input class="input" type="email" name="contact_recovery_email" value="${esc(state.user.contact_recovery_email || '')}" placeholder="email@gmail.com"></div>
+            </div>
+            <div class="field"><label>Địa chỉ / Khu vực công tác</label><input class="input" name="contact_address" value="${esc(state.user.contact_address || '')}" placeholder="TP. Hồ Chí Minh / Hà Nội"></div>
+            <div class="field"><label>Ghi chú ngắn (tùy chọn)</label><input class="input" name="contact_note" value="${esc(state.user.contact_note || '')}" placeholder="Ví dụ: Liên hệ giờ hành chính"></div>
+            <div class="field">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" name="include_contact_footer" ${state.user.include_contact_footer !== false ? 'checked' : ''}> Tự động hiện khối Thông tin liên hệ ở cuối mỗi thư gửi đi (có thể tắt khi soạn từng thư)
+              </label>
+            </div>
+            <button class="btn btn-primary" type="submit">Lưu thông tin liên hệ</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>Quản lý &amp; Giải phóng dung lượng</h3>
+          ${(() => {
+            const st = state.storageSummary || state.storage || { used_bytes: 0, quota_bytes: 536870912, trash_spam_count: 0, heavy_messages: [] };
+            const pct = Math.min(100, Math.round(((st.used_bytes || 0) / Math.max(1, st.quota_bytes || 1)) * 100));
+            return `
+              <div style="display:flex;justify-content:space-between;font-size:13px;">
+                <strong>Đã dùng: ${fmtBytes(st.used_bytes || 0)}</strong>
+                <span style="color:var(--muted);">Hạn mức: ${fmtBytes(st.quota_bytes || 536870912)} (${pct}%)</span>
+              </div>
+              <div class="quota-bar"><div class="quota-fill" style="width:${pct}%;"></div></div>
+              <p style="font-size:12.5px;color:var(--muted);">Hệ thống tự động nén ảnh lớn khi gửi và nén tệp văn bản khi lưu trên kho lưu trữ để tiết kiệm dung lượng.</p>
+              <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;">
+                <button class="btn btn-sm btn-danger" id="btn-storage-cleanup" type="button">Dọn sạch Thùng rác &amp; Thư rác (${st.trash_spam_count || 0})</button>
+              </div>
+              ${(st.heavy_messages || []).length ? `
+                <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">Thư chiếm nhiều dung lượng nhất:</div>
+                <div style="max-height:175px;overflow-y:auto;">
+                  ${(st.heavy_messages || []).slice(0, 6).map(hm => `
+                    <div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--line);font-size:12.5px;">
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(hm.subject || '(Không tiêu đề)')}</span>
+                      <strong style="white-space:nowrap;">${fmtBytes(Number(hm.raw_size || 0) + Number(hm.att_size || 0))}</strong>
+                    </div>
+                  `).join('')}
+                </div>
+              ` : ''}
+            `;
+          })()}
+        </div>
       </div>
 
       <div class="grid-2">
@@ -737,17 +908,17 @@ function renderSettingsView() {
 
 function renderAdminView() {
   const ov = state.adminOverview || { stats: {}, departments: [], positions: [] };
-  const isSuper = state.user.role === 'super_admin';
-  const canManageUsers = isSuper || (state.user.permissions || []).includes('admin.department.users');
-  const assignablePositions = isSuper
-    ? (ov.positions || [])
-    : (ov.positions || []).filter(p => Number(p.level_rank || 0) < Number(state.user.level_rank || 0));
+  const isSuper = state.user.role === 'super_admin' || Boolean(state.user.is_env_admin);
+  const isExecHead = state.user.department_code === 'ban_dieu_hanh' && state.user.position_code === 'truong_ban';
+  const fullAdmin = isSuper || isExecHead;
+  const canManageUsers = fullAdmin;
+  const assignablePositions = ov.positions || [];
 
   return `
     <div class="panel-scroll">
       <div class="panel-head">
         <h2>Quản trị Hệ thống — Nhà Hán Ngữ</h2>
-        <span class="badge badge-crimson">${isSuper ? 'Quản trị cao nhất (Toàn đơn vị)' : `Phạm vi: ${esc(state.user.department_name)}`}</span>
+        <span class="badge badge-crimson">${isSuper ? 'Quản trị cao nhất (Toàn đơn vị)' : 'Trưởng ban Ban Điều hành (Toàn quyền quản trị)'}</span>
       </div>
 
       <div class="grid-4">
@@ -761,7 +932,75 @@ function renderAdminView() {
         <button class="tab-btn ${state.adminTab === 'users' ? 'active' : ''}" data-admin-tab="users">Tài khoản &amp; Hộp thư</button>
         <button class="tab-btn ${state.adminTab === 'org' ? 'active' : ''}" data-admin-tab="org">Ban &amp; Chức vụ</button>
         <button class="tab-btn ${state.adminTab === 'domains' ? 'active' : ''}" data-admin-tab="domains">Tên miền &amp; DNS</button>
-        <button class="tab-btn ${state.adminTab === 'audit' ? 'active' : ''}" data-admin-tab="audit">Nhật ký &amp; Xuất báo cáo</button>
+        <button class="tab-btn ${state.adminTab === 'maintenance' ? 'active' : ''}" data-admin-tab="maintenance">Bảo trì &amp; Thông báo</button>
+        <button class="tab-btn ${state.adminTab === 'maintenance'
+          ? (() => {
+              const mt = state.adminMaintenance?.maintenance || {};
+              const activeU = state.adminMaintenance?.stats?.active_users || ov.stats.users || 0;
+              return `
+                <div class="grid-2">
+                  <div class="card">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+                      <h3 style="margin:0;">Chế độ Bảo trì Hệ thống</h3>
+                      <span class="badge ${mt.enabled ? 'badge-err' : 'badge-ok'}">${mt.enabled ? 'ĐANG BẬT BẢO TRÌ (503)' : 'Đang hoạt động'}</span>
+                    </div>
+                    <p style="font-size:13px;color:var(--muted);margin-top:0;">Khi bật bảo trì, thành viên thường sẽ thấy trang bảo trì 503 chuẩn Nhà Hán Ngữ. Quản trị cao nhất và Trưởng ban Điều hành vẫn truy cập bình thường.</p>
+                    <form id="admin-maint-form">
+                      <div class="field">
+                        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                          <input type="checkbox" name="enabled" ${mt.enabled ? 'checked' : ''}> <strong>Bật chế độ bảo trì toàn hệ thống</strong>
+                        </label>
+                      </div>
+                      <div class="field"><label>Tiêu đề trang bảo trì</label><input class="input" name="title" value="${esc(mt.title || 'Hệ thống Thư điện tử Nhà Hán Ngữ đang bảo trì nâng cấp')}" required></div>
+                      <div class="field"><label>Nội dung thông báo</label><textarea class="textarea" name="message" rows="3">${esc(mt.message || '')}</textarea></div>
+                      <div class="field"><label>Thời gian dự kiến hoàn tất</label><input class="input" name="expectedEnd" value="${esc(mt.expectedEnd || '')}" placeholder="Ví dụ: 23:30 hôm nay, 23/12/2026"></div>
+                      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                        <button class="btn btn-primary" type="submit">Lưu cấu hình bảo trì</button>
+                        <a class="btn btn-outline" href="/api/admin/maintenance/preview" target="_blank">Xem trước trang 503 ↗</a>
+                      </div>
+                    </form>
+                  </div>
+
+                  <div class="card">
+                    <h3 style="margin-top:0;">Gửi Email Thông báo Hàng loạt (100% Times New Roman)</h3>
+                    <form id="admin-broadcast-form">
+                      <div class="grid-2">
+                        <div class="field">
+                          <label>Loại thông báo</label>
+                          <select class="select" name="category">
+                            <option value="maintenance">Thông báo Bảo trì</option>
+                            <option value="announcement">Thông báo Ban Điều hành</option>
+                            <option value="security">Cảnh báo Bảo mật</option>
+                          </select>
+                        </div>
+                        <div class="field">
+                          <label>Đối tượng nhận</label>
+                          <select class="select" name="scope" id="nhn-bcast-scope">
+                            <option value="all">Tất cả tài khoản hoạt động (${activeU})</option>
+                            ${(ov.departments || []).map(d => `<option value="dept:${esc(d.code)}">Ban: ${esc(d.name)}</option>`).join('')}
+                            <option value="custom">Danh sách email tùy chọn</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div class="field" id="nhn-bcast-custom-wrap" style="display:none;">
+                        <label>Danh sách email tùy chọn (phân tách bằng dấu phẩy hoặc xuống dòng)</label>
+                        <textarea class="textarea" name="custom_emails" rows="2" placeholder="a@nhahanngu.io.vn, b@gmail.com"></textarea>
+                      </div>
+                      <div class="field"><label>Tiêu đề email</label><input class="input" name="subject" required value="${esc(mt.title || '[Nhà Hán Ngữ] Thông báo bảo trì hệ thống')}"></div>
+                      <div class="field"><label>Nội dung thông báo</label><textarea class="textarea" name="message" rows="4" required>${esc(mt.message || '')}</textarea></div>
+                      <div class="field"><label>Thời gian dự kiến hoàn tất (tùy chọn)</label><input class="input" name="expectedEnd" value="${esc(mt.expectedEnd || '')}"></div>
+                      <div class="field">
+                        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                          <input type="checkbox" name="also_notify_in_app" checked> Đồng thời gửi thông báo trong hộp thư
+                        </label>
+                      </div>
+                      <button class="btn btn-primary" type="submit">${ICONS.send} Gửi Email Thông báo</button>
+                    </form>
+                  </div>
+                </div>
+              `;
+            })()
+          : state.adminTab === 'audit' ? 'active' : ''}" data-admin-tab="audit">Nhật ký &amp; Xuất báo cáo</button>
       </div>
 
       ${
@@ -777,7 +1016,7 @@ function renderAdminView() {
             <div class="field"><label>Mật khẩu khởi tạo</label><input class="input" name="password" type="password" required minlength="8" placeholder="Tối thiểu 8 ký tự"></div>
             <div class="field">
               <label>Ban công tác</label>
-              <select class="select" name="department_code" ${isSuper ? '' : 'disabled'}>
+              <select class="select" name="department_code" ${fullAdmin ? '' : 'disabled'}>
                 ${(ov.departments || [])
                   .map(d => `<option value="${esc(d.code)}" ${d.code === state.user.department_code ? 'selected' : ''}>${esc(d.name)}</option>`)
                   .join('')}
@@ -958,20 +1197,37 @@ function renderAdminView() {
 function renderComposeModal() {
   if (!state.compose) return '';
   const c = state.compose;
+  const hasExternal = (c.to + ',' + c.cc + ',' + c.bcc)
+    .split(/[,;\n]+/)
+    .map(x => x.trim().toLowerCase())
+    .some(x => x.includes('@') && !x.endsWith('@nhahanngu.io.vn'));
   return `
     <div class="modal-backdrop" id="compose-backdrop">
-      <div class="modal">
+      <div class="modal modal-wide">
         <div class="modal-head">
-          <h3>Soạn thư mới — Nhà Hán Ngữ</h3>
-          <button class="btn btn-sm btn-outline" id="btn-close-compose">${ICONS.close}</button>
+          <div>
+            <h3 style="margin:0;">Soạn thư mới — Nhà Hán Ngữ</h3>
+            <small style="color:var(--muted);">Thư gửi đi chuẩn 100% font Times New Roman · Dán trực tiếp từ Word/HTML giữ nguyên định dạng</small>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span id="compose-autosave-label" style="font-size:12px;color:var(--muted);">${esc(c.autoSaveStatus || '')}</span>
+            <button class="btn btn-sm btn-outline" id="btn-close-compose" type="button">${ICONS.close}</button>
+          </div>
         </div>
         <form id="compose-form">
-          <div class="field"><label>Người nhận (To)</label><input class="input" name="to" value="${esc(c.to)}" required placeholder="nguoinhan@example.com"></div>
-          <div class="grid-2">
-            <div class="field"><label>Cc</label><input class="input" name="cc" value="${esc(c.cc)}" placeholder="Tùy chọn"></div>
-            <div class="field"><label>Bcc</label><input class="input" name="bcc" value="${esc(c.bcc)}" placeholder="Tùy chọn"></div>
+          <div class="field" style="margin-bottom:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <label>Người nhận (To)</label>
+              <button type="button" class="btn btn-sm btn-outline" id="btn-toggle-ccbcc" style="padding:2px 8px;font-size:11.5px;">${c.showCcBcc ? 'Ẩn Cc / Bcc' : '+ Thêm Cc / Bcc'}</button>
+            </div>
+            <input class="input" name="to" value="${esc(c.to)}" required placeholder="nguoinhan@example.com (cách nhau bằng dấu phẩy)">
+            <div id="compose-ext-badge">${hasExternal ? '<span class="ext-warn-pill">Lưu ý: Có người nhận ngoài đơn vị (@nhahanngu.io.vn)</span>' : ''}</div>
           </div>
-          <div class="grid-2">
+          <div class="grid-2" id="compose-ccbcc-row" style="${c.showCcBcc ? '' : 'display:none;'}margin-bottom:8px;">
+            <div class="field"><label>Cc</label><input class="input" name="cc" value="${esc(c.cc)}" placeholder="Đồng gửi (tùy chọn)"></div>
+            <div class="field"><label>Bcc</label><input class="input" name="bcc" value="${esc(c.bcc)}" placeholder="Ẩn danh người nhận (tùy chọn)"></div>
+          </div>
+          <div class="grid-2" style="margin-bottom:8px;">
             <div class="field"><label>Tiêu đề</label><input class="input" name="subject" value="${esc(c.subject)}" required placeholder="Nhập tiêu đề thư"></div>
             <div class="field">
               <label>Chèn mẫu thư Nhà Hán Ngữ</label>
@@ -982,19 +1238,109 @@ function renderComposeModal() {
             </div>
           </div>
           <div class="field">
-            <label>Nội dung thư</label>
-            <textarea class="textarea" name="html" style="min-height:210px;">${esc(c.html)}</textarea>
+            <div class="word-toolbar" role="toolbar" aria-label="Thanh công cụ soạn thảo chuẩn Word">
+              <button type="button" class="word-btn" data-cmd="undo" title="Hoàn tác">↶</button>
+              <button type="button" class="word-btn" data-cmd="redo" title="Làm lại">↷</button>
+              <span class="word-sep"></span>
+              <button type="button" class="word-btn" data-cmd="bold" title="In đậm"><b>B</b></button>
+              <button type="button" class="word-btn" data-cmd="italic" title="In nghiêng"><i>I</i></button>
+              <button type="button" class="word-btn" data-cmd="underline" title="Gạch chân"><u>U</u></button>
+              <button type="button" class="word-btn" data-cmd="strikeThrough" title="Gạch ngang"><s>S</s></button>
+              <span class="word-sep"></span>
+              <select class="word-select" id="word-font-size" title="Cỡ chữ">
+                <option value="">Cỡ chữ</option>
+                <option value="2">11pt (Nhỏ)</option>
+                <option value="3">13pt (Chuẩn)</option>
+                <option value="4">14pt (Vừa)</option>
+                <option value="5">18pt (Lớn)</option>
+                <option value="6">24pt (Tiêu đề)</option>
+              </select>
+              <input type="color" class="word-color" id="word-fore-color" value="#1F1B18" title="Màu chữ">
+              <input type="color" class="word-color" id="word-back-color" value="#FFF3B0" title="Màu tô nền">
+              <span class="word-sep"></span>
+              <button type="button" class="word-btn" data-cmd="justifyLeft" title="Căn trái">≡L</button>
+              <button type="button" class="word-btn" data-cmd="justifyCenter" title="Căn giữa">≡C</button>
+              <button type="button" class="word-btn" data-cmd="justifyRight" title="Căn phải">≡R</button>
+              <button type="button" class="word-btn" data-cmd="justifyFull" title="Căn đều">≡J</button>
+              <span class="word-sep"></span>
+              <button type="button" class="word-btn" data-cmd="insertUnorderedList" title="Danh sách chấm">• List</button>
+              <button type="button" class="word-btn" data-cmd="insertOrderedList" title="Danh sách số">1. List</button>
+              <button type="button" class="word-btn" data-cmd="outdent" title="Giảm thụt lề">⇤</button>
+              <button type="button" class="word-btn" data-cmd="indent" title="Tăng thụt lề">⇥</button>
+              <button type="button" class="word-btn" data-cmd="formatBlock" data-val="blockquote" title="Trích dẫn">❝</button>
+              <button type="button" class="word-btn" data-cmd="insertHorizontalRule" title="Đường kẻ ngang">―</button>
+              <span class="word-sep"></span>
+              <button type="button" class="word-btn" id="word-insert-table" title="Chèn bảng">⊞ Bảng</button>
+              <button type="button" class="word-btn" id="word-insert-link" title="Chèn liên kết">🔗 Link</button>
+              <button type="button" class="word-btn" id="word-insert-img" title="Chèn ảnh nội tuyến">🖼 Ảnh</button>
+              <button type="button" class="word-btn" data-cmd="removeFormat" title="Xóa định dạng">✕ Định dạng</button>
+              <span class="word-sep"></span>
+              <button type="button" class="word-btn ${c.htmlMode ? 'active' : ''}" id="word-toggle-html" title="Chế độ dán/sửa mã HTML trực tiếp">&lt;/&gt; HTML</button>
+              <button type="button" class="word-btn" id="word-preview-btn" title="Xem trước thư gửi đi">👁 Xem trước</button>
+            </div>
+            ${
+              c.htmlMode
+                ? `<textarea class="word-source" id="word-source-box" name="html" placeholder="Dán mã HTML trực tiếp vào đây (giữ nguyên 100% bố cục)...">${esc(c.html)}</textarea>`
+                : `<div class="word-editor" id="word-editor-box" contenteditable="true" spellcheck="true">${c.html || ''}</div><textarea name="html" style="display:none;">${esc(c.html)}</textarea>`
+            }
           </div>
-          <div class="field">
-            <label>Tệp đính kèm (tối đa ${fmtBytes(state.brand?.maxAttachmentBytes || 15 * 1024 * 1024)}/tệp)</label>
-            <input class="input" type="file" id="compose-files" multiple>
+          <div class="field" style="margin-top:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+              <label style="margin:0;">Tệp đính kèm (tối đa ${fmtBytes(state.brand?.maxAttachmentBytes || 15 * 1024 * 1024)}/tệp)</label>
+              <label style="font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="checkbox" id="chk-compress-img" ${c.compressImages ? 'checked' : ''}> Tự động nén ảnh lớn để tiết kiệm dung lượng
+              </label>
+            </div>
+            <input class="input" type="file" id="compose-files" multiple style="margin-top:4px;">
             <div id="compose-att-list" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;">
               ${(c.attachments || []).map((a, i) => `<span class="badge">${esc(a.filename)} (${fmtBytes(a.size)}) <button type="button" data-rm-att="${i}" style="border:0;background:none;cursor:pointer;">×</button></span>`).join('')}
             </div>
           </div>
+          <div class="compose-opts">
+            <label>
+              <input type="checkbox" id="chk-contact-footer" ${c.includeContactFooter ? 'checked' : ''}> Đính kèm thông tin liên hệ của tôi ở cuối thư (bỏ chọn nếu không muốn hiện)
+            </label>
+          </div>
           <div class="modal-foot">
             <button class="btn btn-outline" type="button" id="btn-save-draft">Lưu nháp</button>
             <button class="btn btn-primary" type="submit">${ICONS.send} Gửi thư</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+}
+
+function renderOnboardingModal() {
+  if (!state.user || state.user.onboarding_completed || state.onboardingDismissed) return '';
+  return `
+    <div class="modal-backdrop">
+      <div class="modal" style="max-width:560px;">
+        <div class="modal-head">
+          <div>
+            <h3 style="margin:0;color:#8B1E1E;">Thiết lập Thông tin liên hệ lần đầu</h3>
+            <small style="color:var(--muted);">Chào mừng bạn đến với Thư điện tử Nhà Hán Ngữ (${esc(state.user.email)})</small>
+          </div>
+        </div>
+        <p style="font-size:13.5px;color:var(--muted);margin-top:0;">Nhập thông tin liên hệ để hệ thống tự động tạo khối chân thư chính thức (font <strong>Times New Roman</strong>) mỗi khi bạn gửi email. Bạn có thể tắt/bỏ tùy chọn này bất cứ lúc nào.</p>
+        <form id="onboarding-contact-form">
+          <div class="grid-2">
+            <div class="field"><label>Họ và tên hiển thị</label><input class="input" name="display_name" value="${esc(state.user.display_name || '')}" required></div>
+            <div class="field"><label>Số điện thoại</label><input class="input" name="contact_phone" placeholder="09xx xxx xxx"></div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>Zalo / Kênh liên hệ</label><input class="input" name="contact_zalo" placeholder="Zalo / Facebook"></div>
+            <div class="field"><label>Email liên hệ dự phòng</label><input class="input" type="email" name="contact_recovery_email" placeholder="email@gmail.com"></div>
+          </div>
+          <div class="field"><label>Địa chỉ / Khu vực công tác</label><input class="input" name="contact_address" placeholder="TP. Hồ Chí Minh / Hà Nội"></div>
+          <div class="field"><label>Đổi mật khẩu mới (tùy chọn — bỏ trống nếu giữ mật khẩu hiện tại)</label><input class="input" type="password" name="new_password" minlength="8" placeholder="Tối thiểu 8 ký tự"></div>
+          <div class="field">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+              <input type="checkbox" name="include_contact_footer" checked> Tự động hiển thị thông tin liên hệ ở cuối mỗi email gửi đi
+            </label>
+          </div>
+          <div class="modal-foot">
+            <button class="btn btn-outline" type="button" id="btn-skip-onboarding">Để sau</button>
+            <button class="btn btn-primary" type="submit">Lưu &amp; Vào hộp thư</button>
           </div>
         </form>
       </div>
@@ -1086,7 +1432,7 @@ function renderApp() {
         <main class="content">${contentHtml}</main>
       </div>
     </div>
-    ${renderComposeModal()}${renderAdminEditModal()}`;
+    ${renderComposeModal()}${renderAdminEditModal()}${renderOnboardingModal()}`;
 }
 
 function render() {
@@ -1365,66 +1711,327 @@ function bindEvents() {
     await loadFolder(state.folder);
   });
 
-  // Compose modal events
-  document.getElementById('btn-close-compose')?.addEventListener('click', () => {
-    state.compose = null;
+  // Reader: Print PDF, Reactions, Thread view
+  document.getElementById('btn-print-msg')?.addEventListener('click', () => printMessageTimesNewRoman(state.selectedMessage));
+  document.getElementById('chk-react-email')?.addEventListener('change', e => {
+    state.reactSendEmail = Boolean(e.target.checked);
+  });
+  document.querySelectorAll('[data-react-emoji]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const m = state.selectedMessage;
+      if (!m) return;
+      const emoji = btn.getAttribute('data-react-emoji');
+      try {
+        const res = await api(`/api/messages/${m.id}/react`, {
+          method: 'POST',
+          body: JSON.stringify({ emoji, send_email_reply: state.reactSendEmail }),
+        });
+        state.selectedMessage.reactions = res.reactions || [];
+        toast(res.notice || (res.toggled === 'added' ? `Đã thả cảm xúc ${emoji}` : `Đã gỡ cảm xúc ${emoji}`), 'ok');
+        render();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+  });
+  document.querySelectorAll('[data-thread-id]').forEach(el => {
+    el.addEventListener('click', () => openMessage(Number(el.getAttribute('data-thread-id'))));
+  });
+
+  // First-login Contact Onboarding
+  document.getElementById('btn-skip-onboarding')?.addEventListener('click', () => {
+    state.onboardingDismissed = true;
     render();
   });
-  document.getElementById('compose-tpl-select')?.addEventListener('change', e => {
-    const tpl = state.templates.find(t => t.id === Number(e.target.value));
-    if (!tpl) return;
-    const form = document.getElementById('compose-form');
-    form.elements.subject.value = tpl.subject || '';
-    form.elements.html.value = tpl.body_html || '';
-  });
-  document.getElementById('compose-files')?.addEventListener('change', async e => {
-    const files = [...(e.target.files || [])];
-    for (const f of files) {
-      const buf = new Uint8Array(await f.arrayBuffer());
-      let bin = '';
-      for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-      state.compose.attachments.push({
-        filename: f.name,
-        contentType: f.type || 'application/octet-stream',
-        size: f.size,
-        base64: btoa(bin),
-      });
+  document.getElementById('onboarding-contact-form')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target).entries());
+    fd.include_contact_footer = Boolean(e.target.elements.include_contact_footer?.checked);
+    try {
+      await api('/api/profile/contact', { method: 'PUT', body: JSON.stringify(fd) });
+      toast('Đã lưu thông tin liên hệ.', 'ok');
+      await refreshInit();
+      render();
+    } catch (err) {
+      toast(err.message, 'err');
     }
+  });
+
+  // Settings: Contact Profile & Storage Cleanup
+  document.getElementById('contact-profile-form')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target).entries());
+    fd.include_contact_footer = Boolean(e.target.elements.include_contact_footer?.checked);
+    try {
+      await api('/api/profile/contact', { method: 'PUT', body: JSON.stringify(fd) });
+      toast('Đã cập nhật thông tin liên hệ & chân thư.', 'ok');
+      await refreshInit();
+      render();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  document.getElementById('btn-storage-cleanup')?.addEventListener('click', async () => {
+    if (!confirm('Xóa vĩnh viễn toàn bộ thư trong Thùng rác và Thư rác để giải phóng dung lượng?')) return;
+    try {
+      const res = await api('/api/storage/cleanup', { method: 'POST' });
+      toast(`Đã dọn ${res.deleted_messages} thư, giải phóng ${fmtBytes(res.freed_bytes || 0)}.`, 'ok');
+      await refreshInit();
+      await loadSettings();
+      render();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // Admin: Maintenance Mode & Broadcast Email
+  document.getElementById('nhn-bcast-scope')?.addEventListener('change', e => {
+    const wrap = document.getElementById('nhn-bcast-custom-wrap');
+    if (wrap) wrap.style.display = e.target.value === 'custom' ? 'block' : 'none';
+  });
+  document.getElementById('admin-maint-form')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const f = e.target.elements;
+    try {
+      const res = await api('/api/admin/maintenance', {
+        method: 'PUT',
+        body: JSON.stringify({
+          enabled: Boolean(f.enabled.checked),
+          title: f.title.value,
+          message: f.message.value,
+          expectedEnd: f.expectedEnd.value,
+        }),
+      });
+      state.adminMaintenance = { ...(state.adminMaintenance || {}), maintenance: res.maintenance };
+      toast(res.maintenance.enabled ? 'Đã bật chế độ bảo trì (HTTP 503).' : 'Đã tắt chế độ bảo trì.', 'ok');
+      render();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  document.getElementById('admin-broadcast-form')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const f = e.target.elements;
+    if (!confirm(`Xác nhận gửi email thông báo "${f.subject.value}"?`)) return;
+    try {
+      const res = await api('/api/admin/maintenance/notify', {
+        method: 'POST',
+        body: JSON.stringify({
+          category: f.category.value,
+          scope: f.scope.value,
+          custom_emails: f.custom_emails?.value || '',
+          subject: f.subject.value,
+          message: f.message.value,
+          expectedEnd: f.expectedEnd.value,
+          also_notify_in_app: Boolean(f.also_notify_in_app.checked),
+        }),
+      });
+      toast(`Đã gửi email ${res.sent}/${res.total} người nhận${res.in_app_notified ? ` · ${res.in_app_notified} thông báo hộp thư` : ''}.`, res.failed && !res.sent ? 'err' : 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // Compose modal events (Word-style Rich Text Editor + Format-Preserving Paste + Undo Send)
+  const syncComposeFields = () => {
     const form = document.getElementById('compose-form');
+    if (!form || !state.compose) return;
     state.compose.to = form.elements.to.value;
     state.compose.cc = form.elements.cc.value;
     state.compose.bcc = form.elements.bcc.value;
     state.compose.subject = form.elements.subject.value;
-    state.compose.html = form.elements.html.value;
+    const ed = document.getElementById('word-editor-box');
+    const srcBox = document.getElementById('word-source-box');
+    const htmlVal = ed ? ed.innerHTML : (srcBox ? srcBox.value : form.elements.html.value);
+    state.compose.html = htmlVal;
+    if (form.elements.html) form.elements.html.value = htmlVal;
+  };
+
+  if (composeAutoSaveTimer) { clearInterval(composeAutoSaveTimer); composeAutoSaveTimer = null; }
+  if (state.compose) {
+    composeAutoSaveTimer = setInterval(async () => {
+      if (!state.compose) { clearInterval(composeAutoSaveTimer); return; }
+      syncComposeFields();
+      if (!state.compose.subject && !state.compose.html && !state.compose.to) return;
+      try {
+        const res = await api('/api/drafts', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: state.compose.draft_id,
+            to: state.compose.to,
+            cc: state.compose.cc,
+            bcc: state.compose.bcc,
+            subject: state.compose.subject,
+            html: state.compose.html,
+            text: state.compose.html.replace(/<[^>]+>/g, ''),
+          }),
+        });
+        state.compose.draft_id = res.id;
+        const t = new Date();
+        state.compose.autoSaveStatus = `Đã tự lưu nháp lúc ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+        const lbl = document.getElementById('compose-autosave-label');
+        if (lbl) lbl.textContent = state.compose.autoSaveStatus;
+      } catch {}
+    }, 15000);
+  }
+
+  document.getElementById('btn-close-compose')?.addEventListener('click', () => {
+    if (composeAutoSaveTimer) { clearInterval(composeAutoSaveTimer); composeAutoSaveTimer = null; }
+    state.compose = null;
+    render();
+  });
+  document.getElementById('btn-toggle-ccbcc')?.addEventListener('click', () => {
+    syncComposeFields();
+    state.compose.showCcBcc = !state.compose.showCcBcc;
+    render();
+  });
+  document.getElementById('chk-compress-img')?.addEventListener('change', e => {
+    if (state.compose) state.compose.compressImages = Boolean(e.target.checked);
+  });
+  document.getElementById('chk-contact-footer')?.addEventListener('change', e => {
+    if (state.compose) state.compose.includeContactFooter = Boolean(e.target.checked);
+  });
+
+  // Format-preserving Paste (Word / Google Docs / HTML)
+  const wordEditor = document.getElementById('word-editor-box');
+  if (wordEditor) {
+    wordEditor.addEventListener('paste', e => {
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const htmlData = cd.getData('text/html');
+      const plainData = cd.getData('text/plain');
+      if (htmlData) {
+        e.preventDefault();
+        document.execCommand('insertHTML', false, cleanPastedHtml(htmlData));
+        syncComposeFields();
+      } else if (plainData && /^\s*<(?:!doctype|html|table|div|p|section|h[1-6])/i.test(plainData)) {
+        e.preventDefault();
+        document.execCommand('insertHTML', false, cleanPastedHtml(plainData));
+        syncComposeFields();
+      } else if (plainData) {
+        e.preventDefault();
+        const preserved = esc(plainData).replace(/\r?\n/g, '<br>');
+        document.execCommand('insertHTML', false, preserved);
+        syncComposeFields();
+      }
+    });
+    wordEditor.addEventListener('input', syncComposeFields);
+  }
+
+  document.querySelectorAll('.word-btn[data-cmd]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const ed = document.getElementById('word-editor-box');
+      if (!ed) return;
+      ed.focus();
+      document.execCommand(btn.getAttribute('data-cmd'), false, btn.getAttribute('data-val') || null);
+      syncComposeFields();
+    });
+  });
+  document.getElementById('word-font-size')?.addEventListener('change', e => {
+    const ed = document.getElementById('word-editor-box');
+    if (ed && e.target.value) { ed.focus(); document.execCommand('fontSize', false, e.target.value); syncComposeFields(); }
+    e.target.value = '';
+  });
+  document.getElementById('word-fore-color')?.addEventListener('input', e => {
+    const ed = document.getElementById('word-editor-box');
+    if (ed) { ed.focus(); document.execCommand('foreColor', false, e.target.value); syncComposeFields(); }
+  });
+  document.getElementById('word-back-color')?.addEventListener('input', e => {
+    const ed = document.getElementById('word-editor-box');
+    if (ed) { ed.focus(); document.execCommand('hiliteColor', false, e.target.value); syncComposeFields(); }
+  });
+  document.getElementById('word-insert-table')?.addEventListener('click', () => {
+    const ed = document.getElementById('word-editor-box');
+    if (!ed) return;
+    const rows = Math.min(20, Math.max(1, Number(prompt('Số hàng của bảng:', '3')) || 3));
+    const cols = Math.min(10, Math.max(1, Number(prompt('Số cột của bảng:', '3')) || 3));
+    let t = '<table style="width:100%;border-collapse:collapse;margin:10px 0;font-family:\'Times New Roman\',Times,serif;"><tbody>';
+    for (let r = 0; r < rows; r++) {
+      t += '<tr>';
+      for (let c = 0; c < cols; c++) {
+        t += `<td style="border:1px solid #CFC6B8;padding:6px 10px;">${r === 0 ? `<strong>Cột ${c + 1}</strong>` : '&nbsp;'}</td>`;
+      }
+      t += '</tr>';
+    }
+    t += '</tbody></table><p><br></p>';
+    ed.focus();
+    document.execCommand('insertHTML', false, t);
+    syncComposeFields();
+  });
+  document.getElementById('word-insert-link')?.addEventListener('click', () => {
+    const ed = document.getElementById('word-editor-box');
+    if (!ed) return;
+    const href = prompt('Nhập địa chỉ liên kết (https://...):', 'https://www.nhahanngu.io.vn');
+    if (href) { ed.focus(); document.execCommand('createLink', false, href); syncComposeFields(); }
+  });
+  document.getElementById('word-insert-img')?.addEventListener('click', () => {
+    const ed = document.getElementById('word-editor-box');
+    if (!ed) return;
+    const srcUrl = prompt('Nhập đường dẫn hình ảnh (https://...):', 'https://');
+    if (srcUrl && /^https?:\/\//i.test(srcUrl)) {
+      ed.focus();
+      document.execCommand('insertHTML', false, `<img src="${esc(srcUrl)}" alt="" style="max-width:100%;height:auto;border-radius:6px;">`);
+      syncComposeFields();
+    }
+  });
+  document.getElementById('word-toggle-html')?.addEventListener('click', () => {
+    syncComposeFields();
+    state.compose.htmlMode = !state.compose.htmlMode;
+    render();
+  });
+  document.getElementById('word-preview-btn')?.addEventListener('click', () => {
+    syncComposeFields();
+    const w = window.open('', '_blank', 'width=760,height=640');
+    if (!w) { toast('Trình duyệt đang chặn cửa sổ xem trước.', 'err'); return; }
+    w.document.write(`<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>Xem trước thư — Nhà Hán Ngữ</title><style>body{margin:24px;background:#FAF7F1;font-family:'Times New Roman',Times,serif;color:#1F1B18;font-size:13.5pt;line-height:1.65;} .card{max-width:680px;margin:0 auto;background:#fff;border:1px solid #E6DEC8;border-radius:12px;padding:26px;}</style></head><body><div class="card"><h2 style="margin-top:0;color:#8B1E1E;">${esc(state.compose.subject || '(Chưa có tiêu đề)')}</h2><div>${state.compose.html || '<em>(Chưa có nội dung)</em>'}</div></div></body></html>`);
+    w.document.close();
+  });
+
+  document.getElementById('compose-tpl-select')?.addEventListener('change', e => {
+    const tpl = state.templates.find(t => t.id === Number(e.target.value));
+    if (!tpl) return;
+    syncComposeFields();
+    state.compose.subject = tpl.subject || '';
+    state.compose.html = tpl.body_html || '';
+    render();
+  });
+  document.getElementById('compose-files')?.addEventListener('change', async e => {
+    syncComposeFields();
+    const files = [...(e.target.files || [])];
+    let totalSaved = 0;
+    for (const f of files) {
+      const processed = state.compose.compressImages ? await compressImageFile(f) : { filename: f.name, contentType: f.type || 'application/octet-stream', bytes: new Uint8Array(await f.arrayBuffer()), compressed: false };
+      if (processed.savedBytes) totalSaved += processed.savedBytes;
+      state.compose.attachments.push({
+        filename: processed.filename,
+        contentType: processed.contentType,
+        size: processed.bytes.byteLength,
+        base64: bytesToBase64(processed.bytes),
+      });
+    }
+    if (totalSaved > 0) toast(`Đã tự động nén ảnh, tiết kiệm ${fmtBytes(totalSaved)}.`, 'ok');
     render();
   });
   document.querySelectorAll('[data-rm-att]').forEach(btn => {
     btn.addEventListener('click', () => {
-      const form = document.getElementById('compose-form');
-      if (form) {
-        state.compose.to = form.elements.to.value;
-        state.compose.cc = form.elements.cc.value;
-        state.compose.bcc = form.elements.bcc.value;
-        state.compose.subject = form.elements.subject.value;
-        state.compose.html = form.elements.html.value;
-      }
+      syncComposeFields();
       state.compose.attachments.splice(Number(btn.getAttribute('data-rm-att')), 1);
       render();
     });
   });
   document.getElementById('btn-save-draft')?.addEventListener('click', async () => {
-    const form = document.getElementById('compose-form');
+    syncComposeFields();
     try {
       const res = await api('/api/drafts', {
         method: 'POST',
         body: JSON.stringify({
           id: state.compose.draft_id,
-          to: form.elements.to.value,
-          cc: form.elements.cc.value,
-          bcc: form.elements.bcc.value,
-          subject: form.elements.subject.value,
-          html: form.elements.html.value,
-          text: form.elements.html.value.replace(/<[^>]+>/g, ''),
+          to: state.compose.to,
+          cc: state.compose.cc,
+          bcc: state.compose.bcc,
+          subject: state.compose.subject,
+          html: state.compose.html,
+          text: state.compose.html.replace(/<[^>]+>/g, ''),
         }),
       });
       state.compose.draft_id = res.id;
@@ -1436,27 +2043,67 @@ function bindEvents() {
   });
   document.getElementById('compose-form')?.addEventListener('submit', async e => {
     e.preventDefault();
-    const f = e.target.elements;
-    try {
-      const res = await api('/api/messages/send', {
-        method: 'POST',
-        body: JSON.stringify({
-          draft_id: state.compose.draft_id,
-          to: f.to.value,
-          cc: f.cc.value,
-          bcc: f.bcc.value,
-          subject: f.subject.value,
-          html: f.html.value,
-          attachments: state.compose.attachments || [],
-        }),
-      });
-      state.compose = null;
-      toast(res.notice || 'Đã gửi thư.', 'ok');
-      await refreshInit();
-      await loadFolder('sent');
-    } catch (err) {
-      toast(err.message, 'err');
+    syncComposeFields();
+    const payload = {
+      draft_id: state.compose.draft_id,
+      to: state.compose.to,
+      cc: state.compose.cc,
+      bcc: state.compose.bcc,
+      subject: state.compose.subject,
+      html: state.compose.html,
+      attachments: state.compose.attachments || [],
+      include_contact_footer: state.compose.includeContactFooter,
+    };
+    const plainCheck = (payload.subject + ' ' + payload.html.replace(/<[^>]+>/g, ' ')).toLowerCase();
+    if (!payload.attachments.length && /đính kèm|dinh kem|gửi kèm|tệp kèm|file đính kèm/i.test(plainCheck)) {
+      if (!confirm('Nội dung thư có nhắc tới tệp đính kèm nhưng bạn chưa chọn tệp nào. Bạn vẫn muốn gửi thư?')) return;
     }
+
+    const savedDraftCompose = { ...state.compose };
+    if (composeAutoSaveTimer) { clearInterval(composeAutoSaveTimer); composeAutoSaveTimer = null; }
+    state.compose = null;
+    render();
+
+    // Thanh đếm ngược Hoàn tác gửi 8 giây (Undo Send)
+    const oldBar = document.getElementById('undo-send-bar');
+    if (oldBar) oldBar.remove();
+    const bar = document.createElement('div');
+    bar.id = 'undo-send-bar';
+    bar.className = 'undo-send-bar';
+    let sec = 8;
+    bar.innerHTML = `<span id="undo-sec-text">Đang gửi thư sau ${sec} giây...</span><button type="button" class="btn btn-sm btn-outline" id="btn-undo-send" style="color:#fff;border-color:#B8862D;">Hoàn tác</button><button type="button" class="btn btn-sm btn-primary" id="btn-send-now">Gửi ngay</button>`;
+    document.body.appendChild(bar);
+
+    const dispatchNow = async () => {
+      if (undoSendTimer) { clearInterval(undoSendTimer); undoSendTimer = null; }
+      bar.remove();
+      try {
+        const res = await api('/api/messages/send', { method: 'POST', body: JSON.stringify(payload) });
+        toast(res.notice || 'Đã gửi thư thành công.', 'ok');
+        await refreshInit();
+        await loadFolder('sent');
+      } catch (err) {
+        state.compose = savedDraftCompose;
+        toast(err.message || 'Gửi thư thất bại.', 'err');
+        render();
+      }
+    };
+
+    bar.querySelector('#btn-undo-send').addEventListener('click', () => {
+      if (undoSendTimer) { clearInterval(undoSendTimer); undoSendTimer = null; }
+      bar.remove();
+      state.compose = savedDraftCompose;
+      toast('Đã hoàn tác gửi thư.', 'ok');
+      render();
+    });
+    bar.querySelector('#btn-send-now').addEventListener('click', dispatchNow);
+
+    undoSendTimer = setInterval(() => {
+      sec--;
+      const lbl = bar.querySelector('#undo-sec-text');
+      if (lbl) lbl.textContent = `Đang gửi thư sau ${sec} giây...`;
+      if (sec <= 0) dispatchNow();
+    }, 1000);
   });
 
   // Contacts

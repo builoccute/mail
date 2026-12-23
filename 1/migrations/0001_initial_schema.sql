@@ -390,3 +390,16 @@ INSERT OR IGNORE INTO settings (key, value_json) VALUES
   ('system_from_email', '"mail@nhahanngu.io.vn"'),
   ('verified_hub_url', '"https://mail.skyfirst.io.vn/verified"'),
   ('max_attachment_mb', '15');
+
+CREATE TABLE IF NOT EXISTS message_reactions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reactor_email TEXT NOT NULL,
+  emoji TEXT NOT NULL,
+  label TEXT,
+  sent_via_email INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(message_id, reactor_email, emoji)
+);
+CREATE INDEX IF NOT EXISTS idx_message_reactions_msg ON message_reactions(message_id);

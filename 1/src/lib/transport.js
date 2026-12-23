@@ -12,6 +12,7 @@ export function buildResendPayload({
   text = '',
   replyTo = '',
   attachments = [],
+  headers = null,
 }) {
   const payload = {
     from,
@@ -23,6 +24,7 @@ export function buildResendPayload({
   if (html) payload.html = html;
   if (text) payload.text = text;
   if (replyTo) payload.reply_to = replyTo;
+  if (headers && typeof headers === 'object' && Object.keys(headers).length) payload.headers = headers;
   if (attachments.length) {
     payload.attachments = attachments.map(a => ({
       filename: a.filename,

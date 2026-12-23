@@ -48,8 +48,35 @@ export async function ensureDatabaseSchema(db) {
   if (schemaBootstrapped || !db) return;
   const check = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='users'").first().catch(() => null);
   if (!check) {
-    const prepared = INITIAL_SCHEMA_STATEMENTS.map(sql => db.prepare(sql));
-    await db.batch(prepared);
+    for (let i = 0; i < INITIAL_SCHEMA_STATEMENTS.length; i += 20) {
+      const slice = INITIAL_SCHEMA_STATEMENTS.slice(i, i + 20);
+      await db.batch(slice.map(sql => db.prepare(sql)));
+    }
   }
+  await db.prepare(`CREATE TABLE IF NOT EXISTS message_reactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    reactor_email TEXT NOT NULL,
+    emoji TEXT NOT NULL,
+    label TEXT,
+    sent_via_email INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(message_id, reactor_email, emoji)
+  )`).run().catch(() => {});
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_message_reactions_msg ON message_reactions(message_id)`).run().catch(() => {});
+  for (const [col, def] of [
+    ['contact_phone', 'TEXT'],
+    ['contact_recovery_email', 'TEXT'],
+    ['contact_zalo', 'TEXT'],
+    ['contact_address', 'TEXT'],
+    ['contact_note', 'TEXT'],
+    ['include_contact_footer', 'INTEGER NOT NULL DEFAULT 1'],
+    ['onboarding_completed', 'INTEGER NOT NULL DEFAULT 0'],
+  ]) {
+    await db.prepare(`ALTER TABLE users ADD COLUMN ${col} ${def}`).run().catch(() => {});
+  }
+  await db.prepare(`ALTER TABLE messages ADD COLUMN read_receipt_at TEXT`).run().catch(() => {});
+  await db.prepare(`UPDATE department_positions SET permissions_json='["mail.use","contacts.use","templates.manage"]' WHERE code IN ('truong_ban','pho_ban','thu_ky')`).run().catch(() => {});
   schemaBootstrapped = true;
 }

@@ -87,7 +87,39 @@ export function htmlToPlainText(html) {
 }
 
 export function plainTextToHtml(text) {
-  return `<div style="font-family:'Segoe UI',Arial,sans-serif;font-size:14.5px;line-height:1.65;color:#1F1B18;">${escapeHtml(text).replace(/\r?\n/g, '<br>')}</div>`;
+  return `<div style="font-family:'Times New Roman',Times,serif;font-size:13.5pt;line-height:1.65;color:#1F1B18;">${escapeHtml(text).replace(/\r?\n/g, '<br>')}</div>`;
+}
+
+// Ép 100% font Times New Roman cho toàn bộ email gửi đi, giữ nguyên 100% xuống dòng, bố cục, bảng, màu sắc
+export function enforceTimesNewRomanHtml(html) {
+  let clean = sanitizeEmailHtml(html || '');
+  if (!clean.trim()) return '';
+  // Nếu nội dung là văn bản thuần (chưa có thẻ HTML xuống dòng/khối), chuyển toàn bộ \n thành <br> để Gmail không dính liền thành 1 đoạn
+  const hasBlockOrBreakTag = /<(?:p|div|br|table|tr|td|th|li|ul|ol|h[1-6]|blockquote|hr|section|article)\b/i.test(clean);
+  if (!hasBlockOrBreakTag) {
+    clean = clean.replace(/\r?\n/g, '<br>');
+  }
+  // Chuẩn hóa mọi thuộc tính font-family bên trong inline style về Times New Roman
+  clean = clean.replace(/font-family\s*:\s*[^;"']+(?=[;"']|$)/gi, "font-family:'Times New Roman',Times,serif");
+  // Chuẩn hóa thẻ <font face="..."> cũ (hay xuất hiện khi copy từ Word/Docs)
+  clean = clean.replace(/(<font\b[^>]*\bface\s*=\s*)(["'])[^"']*\2/gi, "$1$2Times New Roman$2");
+  // Bổ sung font-family trực tiếp cho các thẻ p/div/td/th/li chưa khai báo để Gmail iOS/Android không ghi đè font hệ thống
+  clean = clean.replace(/<(p|div|td|th|li)(\s[^>]*)?>/gi, (full, tag, attrs = '') => {
+    if (/font-family/i.test(attrs)) return full;
+    if (/style\s*=/i.test(attrs)) {
+      return `<${tag}${attrs.replace(/style\s*=\s*(["'])([\s\S]*?)\1/i, (_sm, q, css) => `style=${q}font-family:'Times New Roman',Times,serif;${css}${q}`)}>`;
+    }
+    return `<${tag}${attrs} style="font-family:'Times New Roman',Times,serif;">`;
+  });
+  if (/<html\b/i.test(clean) && /<body\b/i.test(clean)) {
+    return clean.replace(/<body([^>]*)>/i, (_m, attrs) => {
+      if (/style\s*=/i.test(attrs)) {
+        return `<body${attrs.replace(/style\s*=\s*(["'])([\s\S]*?)\1/i, (_sm, q, css) => `style=${q}font-family:'Times New Roman',Times,serif;${css}${q}`)}>`;
+      }
+      return `<body${attrs} style="font-family:'Times New Roman',Times,serif;">`;
+    });
+  }
+  return `<div style="font-family:'Times New Roman',Times,serif;font-size:13.5pt;line-height:1.65;color:#1F1B18;">${clean}</div>`;
 }
 
 export function makePreview(text, maxLen = 160) {

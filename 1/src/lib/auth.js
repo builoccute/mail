@@ -87,6 +87,8 @@ export async function getCurrentUser(request, env) {
   const row = await env.DB.prepare(
     `SELECT u.id, u.email, u.display_name, u.role, u.department_code, u.position_code, u.status,
             u.quota_bytes, u.mfa_enabled, u.verified_status, u.public_dossier_code, u.is_env_admin,
+            u.contact_phone, u.contact_recovery_email, u.contact_zalo, u.contact_address, u.contact_note,
+            u.include_contact_footer, u.onboarding_completed,
             d.name AS department_name, p.name AS position_name, p.permissions_json, p.level_rank,
             s.expires_at, s.id AS session_id
      FROM sessions s
@@ -106,10 +108,14 @@ export async function getCurrentUser(request, env) {
   } catch {
     permissions = [];
   }
-  if (row.role === 'super_admin') {
+  const isExecHead = row.department_code === 'ban_dieu_hanh' && row.position_code === 'truong_ban' && row.status === 'active';
+  if (row.role === 'super_admin' || Boolean(row.is_env_admin)) {
     permissions = ['*'];
-  } else if (row.role === 'admin') {
-    permissions = [...new Set([...permissions, 'admin.department.view', 'admin.department.users', 'admin.audit.view', 'templates.manage'])];
+  } else if (isExecHead) {
+    permissions = [...new Set([...permissions, 'admin.portal', 'admin.department.view', 'admin.department.users', 'admin.audit.view', 'admin.maintenance', 'templates.manage'])];
+  } else {
+    // Tuyệt đối không cấp bất kỳ quyền quản trị nào cho các chức vụ/ban khác
+    permissions = permissions.filter((p) => !String(p).startsWith('admin.') && p !== '*');
   }
   return {
     id: row.id,
@@ -127,6 +133,13 @@ export async function getCurrentUser(request, env) {
     verified_status: row.verified_status || 'unverified',
     public_dossier_code: row.public_dossier_code || null,
     is_env_admin: Boolean(row.is_env_admin),
+    contact_phone: row.contact_phone || '',
+    contact_recovery_email: row.contact_recovery_email || '',
+    contact_zalo: row.contact_zalo || '',
+    contact_address: row.contact_address || '',
+    contact_note: row.contact_note || '',
+    include_contact_footer: row.include_contact_footer === null || row.include_contact_footer === undefined ? true : Boolean(row.include_contact_footer),
+    onboarding_completed: Boolean(row.onboarding_completed || row.is_env_admin),
     permissions,
     session_id: row.session_id,
   };
@@ -142,20 +155,27 @@ export async function destroySession(request, env) {
 }
 
 export function isSuperAdmin(user) {
-  return Boolean(user && user.role === 'super_admin');
+  return Boolean(user && (user.role === 'super_admin' || user.is_env_admin));
+}
+
+export function isExecutiveHead(user) {
+  return Boolean(
+    user &&
+    user.status === 'active' &&
+    user.department_code === 'ban_dieu_hanh' &&
+    user.position_code === 'truong_ban'
+  );
 }
 
 export function hasPermission(user, perm) {
   if (!user) return false;
-  if (user.role === 'super_admin' || user.permissions?.includes('*')) return true;
+  if (isSuperAdmin(user)) return true;
+  if (String(perm).startsWith('admin.')) {
+    return isExecutiveHead(user);
+  }
   return Boolean(user.permissions?.includes(perm));
 }
 
 export function canAccessAdminPortal(user) {
-  return Boolean(
-    user &&
-    (user.role === 'super_admin' ||
-      user.role === 'admin' ||
-      hasPermission(user, 'admin.department.view'))
-  );
+  return Boolean(user && (isSuperAdmin(user) || isExecutiveHead(user)));
 }

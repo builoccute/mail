@@ -3,7 +3,7 @@
 function wrapBrandEmail({ title, greeting, bodyHtml, closing = 'Trân trọng,' }) {
   return `<!doctype html>
 <html lang="vi">
-<body style="margin:0;padding:0;background:#F7F4EE;font-family:'Segoe UI',Arial,sans-serif;color:#1F1B18;">
+<body style="margin:0;padding:0;background:#F7F4EE;font-family:'Times New Roman',Times,serif;color:#1F1B18;">
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#F7F4EE;padding:24px 12px;">
     <tr>
       <td align="center">
@@ -126,8 +126,9 @@ export const SYSTEM_EMAIL_TEMPLATES = [
 export async function ensureSystemTemplates(db) {
   for (const tpl of SYSTEM_EMAIL_TEMPLATES) {
     await db.prepare(
-      `INSERT OR IGNORE INTO mail_templates (code, owner_user_id, name, category, subject, body_html, is_system)
-       VALUES (?, NULL, ?, ?, ?, ?, 1)`
+      `INSERT INTO mail_templates (code, owner_user_id, name, category, subject, body_html, is_system)
+       VALUES (?, NULL, ?, ?, ?, ?, 1)
+       ON CONFLICT(code) DO UPDATE SET body_html = excluded.body_html WHERE is_system = 1`
     ).bind(tpl.code, tpl.name, tpl.category, tpl.subject, tpl.body_html).run();
   }
 }
