@@ -127,9 +127,14 @@ async function getStorageUsageBytes(env, userId) {
   return Number(row?.mail_bytes || 0) + Number(row?.att_bytes || 0);
 }
 
+function getSigningSecret(env) {
+  return String(env.ATTACHMENT_SIGNING_SECRET || env.SESSION_PEPPER || env.VERIFIED_SYNC_SECRET || '').trim();
+}
+
 async function buildMfaChallengeToken(env, userId, ip) {
   const exp = Math.floor(Date.now() / 1000) + 300;
-  const secret = String(env.SESSION_PEPPER || env.ATTACHMENT_SIGNING_SECRET || 'nhn-mfa-challenge');
+  const secret = String(env.SESSION_PEPPER || env.ATTACHMENT_SIGNING_SECRET || env.VERIFIED_SYNC_SECRET || '').trim();
+  if (!secret) throw new Error('Thiếu cấu hình khóa bảo mật phiên.');
   const sig = await hmacSha256Hex(secret, `mfa:${userId}:${exp}:${ip}`);
   return `${userId}.${exp}.${sig}`;
 }
@@ -141,7 +146,8 @@ async function verifyMfaChallengeToken(env, token, ip) {
   const uid = Number(uidStr);
   const exp = Number(expStr);
   if (!uid || !exp || exp < Math.floor(Date.now() / 1000)) return null;
-  const secret = String(env.SESSION_PEPPER || env.ATTACHMENT_SIGNING_SECRET || 'nhn-mfa-challenge');
+  const secret = String(env.SESSION_PEPPER || env.ATTACHMENT_SIGNING_SECRET || env.VERIFIED_SYNC_SECRET || '').trim();
+  if (!secret) return null;
   const expected = await hmacSha256Hex(secret, `mfa:${uid}:${exp}:${ip}`);
   if (!timingSafeEqualStr(expected, sig)) return null;
   return uid;
@@ -332,14 +338,38 @@ async function processSendQueue(env) {
     const to = JSON.parse(item.to_json || '[]');
     const cc = JSON.parse(item.cc_json || '[]');
     const bcc = JSON.parse(item.bcc_json || '[]');
+    let replyTo = brand.systemFromEmail;
+    if (item.mailbox_id) {
+      const mbRow = await env.DB.prepare('SELECT address FROM mailboxes WHERE id = ?').bind(item.mailbox_id).first().catch(() => null);
+      if (mbRow?.address) replyTo = mbRow.address;
+    }
+    const queuedAtts = [];
+    if (item.message_id) {
+      const { results: attRows } = await env.DB.prepare(
+        'SELECT filename, content_type, storage_key FROM attachments WHERE message_id = ?'
+      ).bind(item.message_id).all().catch(() => ({ results: [] }));
+      for (const a of attRows || []) {
+        const obj = await getObject(env, a.storage_key).catch(() => null);
+        if (obj) {
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          queuedAtts.push({
+            filename: a.filename,
+            contentType: a.content_type || 'application/octet-stream',
+            base64: uint8ArrayToBase64(bytes),
+          });
+        }
+      }
+    }
     const result = await sendViaResend(env, {
       from: item.from_address || `${brand.name} <${brand.systemFromEmail}>`,
       to,
       cc,
       bcc,
+      replyTo,
       subject: item.subject,
       html: item.html_body || '',
       text: item.text_body || '',
+      attachments: queuedAtts,
     });
 
     const attempts = Number(item.attempts || 0) + 1;
@@ -396,7 +426,7 @@ async function handleApi(request, env, ctx) {
   // ---- API liên thông xác minh công khai cho cổng chính Sky First (2 tài khoản Cloudflare khác nhau) ----
   if (path === '/api/verified-feed' && method === 'GET') {
     const configuredKey = String(env.VERIFIED_SYNC_SECRET || '').trim();
-    const providedKey = String(request.headers.get('X-Verified-Key') || '').trim();
+    const providedKey = String(request.headers.get('X-Verified-Key') || request.headers.get('X-Verified-Sync-Secret') || '').trim();
     if (!configuredKey || !timingSafeEqualStr(configuredKey, providedKey)) {
       return unauthorized('Khóa liên thông xác minh không hợp lệ.');
     }
@@ -439,7 +469,7 @@ async function handleApi(request, env, ctx) {
           department_name: row.department_name || 'Nhà Hán Ngữ',
           position_name: row.position_name || 'Thành viên',
           status: row.status,
-          verified_status: row.status === 'active' ? 'verified' : 'suspended',
+          verified_status: row.status !== 'active' ? 'suspended' : (row.verified_status || 'unverified'),
           organization: `${brand.name} (${brand.affiliation})`,
           domain: `@${brand.primaryDomain}`,
           created_at: row.created_at,
@@ -483,7 +513,7 @@ async function handleApi(request, env, ctx) {
           department_name: row.department_name || 'Nhà Hán Ngữ',
           position_name: row.position_name || 'Thành viên',
           status: row.status,
-          verified_status: row.status === 'active' ? 'verified' : 'suspended',
+          verified_status: row.status !== 'active' ? 'suspended' : (row.verified_status || 'unverified'),
           organization: `${brand.name} (${brand.affiliation})`,
           domain: `@${brand.primaryDomain}`,
           created_at: row.created_at,
@@ -568,12 +598,17 @@ async function handleApi(request, env, ctx) {
 
   // ---- Xác minh bước 2 MFA (TOTP hoặc mã khôi phục) ----
   if (path === '/api/auth/mfa/verify' && method === 'POST') {
+    const mfaRateKey = `mfa:${ip}`;
+    const mfaLimit = await checkLoginRateLimit(env.DB, mfaRateKey, 8, 600);
+    if (!mfaLimit.allowed) {
+      return json({ ok: false, error: 'Bạn đã nhập sai mã xác thực quá nhiều lần. Vui lòng thử lại sau 10 phút.' }, 429);
+    }
     const body = await bodyJson(request).catch(() => null);
     if (!body) return badRequest('Dữ liệu không hợp lệ.');
     const uid = await verifyMfaChallengeToken(env, body.challengeToken, ip);
     if (!uid) return unauthorized('Phiên xác minh 2 lớp đã hết hạn. Vui lòng đăng nhập lại.');
 
-    const user = await env.DB.prepare('SELECT * FROM users WHERE id = ? AND status = "active"').bind(uid).first();
+    const user = await env.DB.prepare("SELECT * FROM users WHERE id = ? AND status = 'active'").bind(uid).first();
     if (!user || !user.mfa_secret) return unauthorized('Tài khoản không hợp lệ.');
 
     const code = String(body.code || '').trim();
@@ -592,7 +627,11 @@ async function handleApi(request, env, ctx) {
       }
     }
 
-    if (!passed) return unauthorized('Mã xác thực 2 lớp không đúng.');
+    if (!passed) {
+      await recordLoginFailure(env.DB, mfaRateKey, 8, 600);
+      return unauthorized('Mã xác thực 2 lớp không đúng.');
+    }
+    await clearLoginLimit(env.DB, mfaRateKey);
 
     const { cookie } = await createSessionCookie(request, env, user.id);
     await env.DB.prepare('UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?').bind(user.id).run();
@@ -613,7 +652,7 @@ async function handleApi(request, env, ctx) {
     const attId = Number(attMatch[1]);
     const exp = Number(url.searchParams.get('exp') || 0);
     const sig = url.searchParams.get('sig') || '';
-    const secret = String(env.ATTACHMENT_SIGNING_SECRET || env.SESSION_PEPPER || 'nhn-attachment-secret');
+    const secret = getSigningSecret(env);
     let authorized = await verifyAttachmentToken(secret, attId, exp, sig);
     if (!authorized) {
       const u = await getCurrentUser(request, env);
@@ -766,30 +805,38 @@ async function handleApi(request, env, ctx) {
 
     let html = '';
     let text = msg.preview || '';
-    const obj = await getObject(env, msg.storage_key).catch(() => null);
-    if (obj) {
-      const rawBytes = new Uint8Array(await obj.arrayBuffer());
-      const parsed = await parseStoredMime(rawBytes).catch(() => null);
-      if (parsed) {
-        html = parsed.html;
-        text = parsed.text;
+    let attachments = [];
+    if (msg.recalled_at && msg.direction === 'inbound') {
+      text = 'Thư này đã được người gửi thu hồi.';
+      html = `<div style="padding:14px 16px;border-radius:10px;background:#FDECEB;color:#8B1E1E;font-size:14px;"><strong>Thư đã được người gửi thu hồi.</strong>${msg.recall_note ? `<div style="margin-top:6px;color:#6C6055;">Lý do: ${escapeHtml(msg.recall_note)}</div>` : ''}</div>`;
+    } else {
+      const obj = await getObject(env, msg.storage_key).catch(() => null);
+      if (obj) {
+        const rawBytes = new Uint8Array(await obj.arrayBuffer());
+        const parsed = await parseStoredMime(rawBytes).catch(() => null);
+        if (parsed) {
+          html = parsed.html;
+          text = parsed.text;
+        } else {
+          text = new TextDecoder().decode(rawBytes);
+          html = plainTextToHtml(text);
+        }
       } else {
-        text = new TextDecoder().decode(rawBytes);
         html = plainTextToHtml(text);
       }
-    } else {
-      html = plainTextToHtml(text);
-    }
 
-    const { results: atts } = await env.DB.prepare('SELECT id, filename, content_type, size, created_at FROM attachments WHERE message_id = ?').bind(id).all();
-    const secret = String(env.ATTACHMENT_SIGNING_SECRET || env.SESSION_PEPPER || 'nhn-attachment-secret');
-    const exp = Math.floor(Date.now() / 1000) + 1800;
-    const attachments = await Promise.all(
-      (atts || []).map(async a => ({
-        ...a,
-        download_url: `/api/attachments/${a.id}/download?exp=${exp}&sig=${await signAttachmentToken(secret, a.id, exp)}`,
-      }))
-    );
+      const { results: atts } = await env.DB.prepare('SELECT id, filename, content_type, size, created_at FROM attachments WHERE message_id = ?').bind(id).all();
+      const secret = getSigningSecret(env);
+      const exp = Math.floor(Date.now() / 1000) + 1800;
+      attachments = await Promise.all(
+        (atts || []).map(async a => ({
+          ...a,
+          download_url: secret
+            ? `/api/attachments/${a.id}/download?exp=${exp}&sig=${await signAttachmentToken(secret, a.id, exp)}`
+            : `/api/attachments/${a.id}/download`,
+        }))
+      );
+    }
 
     const { results: msgLabels } = await env.DB.prepare(
       'SELECT l.id, l.name, l.color FROM labels l JOIN message_labels ml ON ml.label_id = l.id WHERE ml.message_id = ?'
@@ -954,7 +1001,7 @@ async function handleApi(request, env, ctx) {
     const externalRecipients = [];
     for (const rcpt of allRecipients) {
       const internalMb = await env.DB.prepare(
-        'SELECT mb.id, mb.user_id, mb.address FROM mailboxes mb JOIN users u ON u.id = mb.user_id WHERE mb.address = ? AND mb.is_active = 1 AND u.status = "active"'
+        "SELECT mb.id, mb.user_id, mb.address FROM mailboxes mb JOIN users u ON u.id = mb.user_id WHERE mb.address = ? AND mb.is_active = 1 AND u.status = 'active'"
       ).bind(rcpt).first();
 
       if (internalMb) {
@@ -1002,11 +1049,14 @@ async function handleApi(request, env, ctx) {
       const extTo = to.filter(r => externalRecipients.includes(r));
       const extCc = cc.filter(r => externalRecipients.includes(r));
       const extBcc = bcc.filter(r => externalRecipients.includes(r));
+      const resendTo = extTo.length ? extTo : (extCc.length ? extCc : [fromMb.address]);
+      const resendCc = extTo.length ? extCc : [];
+      const resendBcc = extBcc;
       const sendRes = await sendViaResend(env, {
         from: fromHeader,
-        to: extTo.length ? extTo : externalRecipients,
-        cc: extTo.length ? extCc : [],
-        bcc: extTo.length ? extBcc : [],
+        to: resendTo,
+        cc: resendCc,
+        bcc: resendBcc,
         replyTo: fromMb.address,
         subject,
         html: rawHtml,
@@ -1033,9 +1083,9 @@ async function handleApi(request, env, ctx) {
             fromMb.id,
             sentMessageId,
             fromHeader,
-            JSON.stringify(extTo.length ? extTo : externalRecipients),
-            JSON.stringify(extTo.length ? extCc : []),
-            JSON.stringify(extTo.length ? extBcc : []),
+            JSON.stringify(resendTo),
+            JSON.stringify(resendCc),
+            JSON.stringify(resendBcc),
             subject,
             storageKey,
             rawHtml,
@@ -1091,12 +1141,20 @@ async function handleApi(request, env, ctx) {
       const { results: copies } = await env.DB.prepare(
         "SELECT id, mailbox_id, storage_key FROM messages WHERE message_id_header = ? AND direction = 'inbound'"
       ).bind(msg.message_id_header).all();
+      const keysToPurge = [];
       for (const c of copies || []) {
+        if (c.storage_key) keysToPurge.push(c.storage_key);
+        const { results: cAtts } = await env.DB.prepare('SELECT storage_key FROM attachments WHERE message_id = ?').bind(c.id).all();
+        for (const a of cAtts || []) {
+          if (a.storage_key) keysToPurge.push(a.storage_key);
+        }
+        await env.DB.prepare('DELETE FROM attachments WHERE message_id = ?').bind(c.id).run();
         await env.DB.prepare(
           "UPDATE messages SET subject = ?, preview = '[Thư đã được người gửi thu hồi]', recalled_at = ?, recall_note = ?, folder = 'trash' WHERE id = ?"
         ).bind(`[Đã thu hồi] ${msg.subject}`, nowIso, reason, c.id).run();
         recalledCount++;
       }
+      if (keysToPurge.length) await deleteObjects(env, keysToPurge);
     }
 
     await env.DB.prepare(
@@ -1357,7 +1415,7 @@ async function handleApi(request, env, ctx) {
     if (newPassword.length < 8) return badRequest('Mật khẩu mới cần tối thiểu 8 ký tự.');
     const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first();
     if (row.is_env_admin) {
-      return badRequest('Tài khoản quản trị cao nhất được đồng bộ từ biến môi trường MK_ADMIN trên Cloudflare.');
+      return badRequest('Tài khoản quản trị cao nhất được đồng bộ từ cấu hình bảo mật hệ thống.');
     }
     const ok = await verifyPassword(currentPassword, row.password_salt, row.password_hash, row.password_iterations);
     if (!ok) return unauthorized('Mật khẩu hiện tại không đúng.');
@@ -1393,7 +1451,27 @@ async function handleApi(request, env, ctx) {
   }
 
   if (path === '/api/settings/mfa/disable' && method === 'POST') {
-    await env.DB.prepare('UPDATE users SET mfa_enabled = 0, mfa_secret = NULL, mfa_recovery_codes_json = "[]" WHERE id = ?').bind(user.id).run();
+    const body = await bodyJson(request).catch(() => ({}));
+    const row = await env.DB.prepare('SELECT mfa_secret, mfa_recovery_codes_json, password_salt, password_hash, password_iterations, is_env_admin FROM users WHERE id = ?').bind(user.id).first();
+    if (!row) return unauthorized();
+    const code = String(body.code || '').trim();
+    const password = String(body.password || '');
+    let verified = false;
+    if (code && row.mfa_secret) {
+      verified = await verifyTotpCode(row.mfa_secret, code);
+      if (!verified) {
+        let codes = [];
+        try { codes = JSON.parse(row.mfa_recovery_codes_json || '[]'); } catch { codes = []; }
+        verified = codes.some(c => timingSafeEqualStr(c, code.toUpperCase()));
+      }
+    }
+    if (!verified && password && !row.is_env_admin) {
+      verified = await verifyPassword(password, row.password_salt, row.password_hash, row.password_iterations);
+    }
+    if (!verified) {
+      return unauthorized('Vui lòng nhập mã xác thực 2 lớp (hoặc mật khẩu tài khoản) để tắt bảo mật 2 lớp.');
+    }
+    await env.DB.prepare("UPDATE users SET mfa_enabled = 0, mfa_secret = NULL, mfa_recovery_codes_json = '[]' WHERE id = ?").bind(user.id).run();
     await audit(env, user, 'account.mfa.disabled', 'user', user.id, null, ip);
     return json({ ok: true });
   }
@@ -1470,7 +1548,7 @@ async function handleApi(request, env, ctx) {
       const deptFilter = url.searchParams.get('department') || '';
       let query = `
         SELECT u.id, u.email, u.display_name, u.role, u.department_code, u.position_code, u.status,
-               u.quota_bytes, u.mfa_enabled, u.is_env_admin, u.last_login_at, u.created_at,
+               u.verified_status, u.quota_bytes, u.mfa_enabled, u.is_env_admin, u.last_login_at, u.created_at,
                d.name AS department_name, p.name AS position_name
         FROM users u
         LEFT JOIN departments d ON d.code = u.department_code
@@ -1502,7 +1580,13 @@ async function handleApi(request, env, ctx) {
       }
       const departmentCode = superFlag ? String(body.department_code || 'ban_chuyen_mon') : user.department_code;
       const positionCode = String(body.position_code || 'thanh_vien');
+      const posRow = await env.DB.prepare('SELECT code, level_rank FROM department_positions WHERE code = ?').bind(positionCode).first();
+      if (!posRow) return badRequest('Chức vụ không tồn tại trong hệ thống.');
+      if (!superFlag && Number(posRow.level_rank || 0) >= Number(user.level_rank || 0)) {
+        return forbidden('Không thể gán chức vụ ngang bằng hoặc cao hơn chức vụ hiện tại của bạn.');
+      }
       const role = superFlag && ['member', 'admin'].includes(body.role) ? body.role : 'member';
+      const verifiedStatus = superFlag && ['verified', 'unverified', 'pending'].includes(body.verified_status) ? body.verified_status : 'unverified';
       const quotaMb = Math.min(5120, Math.max(50, Number(body.quota_mb || 512)));
 
       const exists = await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(email).first();
@@ -1510,9 +1594,9 @@ async function handleApi(request, env, ctx) {
 
       const { salt, hash, iterations } = await hashPassword(password);
       const res = await env.DB.prepare(
-        `INSERT INTO users (email, display_name, password_salt, password_hash, password_iterations, role, department_code, position_code, status, quota_bytes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`
-      ).bind(email, displayName, salt, hash, iterations, role, departmentCode, positionCode, quotaMb * 1024 * 1024).run();
+        `INSERT INTO users (email, display_name, password_salt, password_hash, password_iterations, role, department_code, position_code, status, verified_status, quota_bytes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`
+      ).bind(email, displayName, salt, hash, iterations, role, departmentCode, positionCode, verifiedStatus, quotaMb * 1024 * 1024).run();
       const newId = res.meta.last_row_id;
 
       await env.DB.prepare(
@@ -1539,11 +1623,23 @@ async function handleApi(request, env, ctx) {
       const vals = [];
 
       if (body.display_name) { sets.push('display_name = ?'); vals.push(String(body.display_name).trim()); }
-      if (body.position_code) { sets.push('position_code = ?'); vals.push(String(body.position_code)); }
+      if (body.position_code) {
+        const posRow = await env.DB.prepare('SELECT code, level_rank FROM department_positions WHERE code = ?').bind(String(body.position_code)).first();
+        if (!posRow) return badRequest('Chức vụ không tồn tại trong hệ thống.');
+        if (!superFlag && Number(posRow.level_rank || 0) >= Number(user.level_rank || 0)) {
+          return forbidden('Không thể gán chức vụ ngang bằng hoặc cao hơn chức vụ hiện tại của bạn.');
+        }
+        sets.push('position_code = ?');
+        vals.push(posRow.code);
+      }
       if (superFlag && body.department_code) { sets.push('department_code = ?'); vals.push(String(body.department_code)); }
       if (superFlag && ['member', 'admin'].includes(body.role) && !target.is_env_admin) {
         sets.push('role = ?');
         vals.push(body.role);
+      }
+      if (superFlag && ['verified', 'unverified', 'pending', 'suspended'].includes(body.verified_status)) {
+        sets.push('verified_status = ?');
+        vals.push(body.verified_status);
       }
       if (['active', 'suspended'].includes(body.status) && !target.is_env_admin) {
         sets.push('status = ?');
@@ -1605,7 +1701,7 @@ async function handleApi(request, env, ctx) {
       const body = await bodyJson(request).catch(() => ({}));
       const domain = String(body.domain || '').trim().toLowerCase();
       if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) return badRequest('Tên miền không hợp lệ.');
-      await env.DB.prepare('INSERT OR IGNORE INTO managed_domains (domain, is_primary, is_active, status) VALUES (?, 0, 1, "active")').bind(domain).run();
+      await env.DB.prepare("INSERT OR IGNORE INTO managed_domains (domain, is_primary, is_active, status) VALUES (?, 0, 1, 'active')").bind(domain).run();
       await audit(env, user, 'admin.domain.added', 'domain', domain, null, ip);
       return json({ ok: true });
     }

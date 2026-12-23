@@ -54,9 +54,66 @@ const state = {
   adminDomains: [],
   adminLogs: [],
   compose: null,
+  adminEditUser: null,
   mfaChallenge: null,
   drawerOpen: false,
 };
+
+const PERM_LABELS = {
+  'mail.use': 'Sử dụng hộp thư',
+  'contacts.use': 'Quản lý danh bạ',
+  'templates.manage': 'Quản lý mẫu thư',
+  'admin.department.view': 'Xem quản trị Ban',
+  'admin.department.users': 'Quản lý thành viên Ban',
+  'admin.audit.view': 'Xem nhật ký hoạt động',
+};
+const STATUS_LABELS = {
+  received: 'Đã nhận',
+  sent: 'Đã gửi',
+  queued: 'Đang chờ gửi lại',
+  failed: 'Gửi thất bại',
+  recalled: 'Đã thu hồi',
+  delivered: 'Đã chuyển phát',
+};
+const DNS_LABELS = {
+  configured: 'Đã cấu hình',
+  pending: 'Chưa kiểm tra',
+  missing: 'Chưa thiết lập',
+  error: 'Lỗi kiểm tra',
+};
+const VERIFIED_LABELS = {
+  verified: 'Đã xác minh',
+  unverified: 'Chưa xác minh',
+  pending: 'Đang xét duyệt',
+  suspended: 'Tạm đình chỉ',
+};
+const AUDIT_LABELS = {
+  'auth.login': 'Đăng nhập hệ thống',
+  'auth.login.mfa': 'Đăng nhập xác thực 2 lớp',
+  'auth.logout': 'Đăng xuất',
+  'mail.send': 'Gửi thư điện tử',
+  'mail.recall': 'Thu hồi thư',
+  'account.password.changed': 'Đổi mật khẩu',
+  'account.mfa.enabled': 'Bật bảo mật 2 lớp',
+  'account.mfa.disabled': 'Tắt bảo mật 2 lớp',
+  'settings.auto_reply.updated': 'Cập nhật trả lời tự động',
+  'admin.user.created': 'Cấp tài khoản mới',
+  'admin.user.updated': 'Cập nhật tài khoản',
+  'admin.user.deleted': 'Xóa tài khoản',
+  'admin.department.saved': 'Lưu thông tin Ban',
+  'admin.position.saved': 'Lưu chức vụ',
+  'admin.domain.added': 'Thêm tên miền',
+  'admin.audit.exported': 'Xuất báo cáo nhật ký',
+};
+
+function labelPerm(code) { return PERM_LABELS[code] || code; }
+function labelStatus(code) { return STATUS_LABELS[code] || code; }
+function labelDns(code) { return DNS_LABELS[code] || code; }
+function labelVerified(code) { return VERIFIED_LABELS[code] || 'Chưa xác minh'; }
+function labelAudit(code) { return AUDIT_LABELS[code] || code; }
+function buildSandboxedDoc(html) {
+  return `<!doctype html><html lang="vi"><head><meta charset="utf-8"><base target="_blank"><style>body{margin:14px;font-family:'Segoe UI',Arial,sans-serif;font-size:14.5px;line-height:1.65;color:#1F1B18;background:#FFFFFF;word-break:break-word;}img{max-width:100%;height:auto;}a{color:#8B1E1E;}</style></head><body>${html || ''}</body></html>`;
+}
 
 function esc(v) {
   return String(v ?? '')
@@ -322,7 +379,7 @@ function renderSidebar() {
         <img class="brand-mark" src="/logo-nhahanngu-mark.png" alt="Nhà Hán Ngữ">
         <div class="brand-text">
           <b>Nhà Hán Ngữ</b>
-          <small>Thuộc Hệ sinh thái Sky First</small>
+          <small>Đơn vị thuộc Hệ sinh thái Sky First</small>
         </div>
       </div>
 
@@ -340,7 +397,7 @@ function renderSidebar() {
 
       <div class="nav-section">Công cụ</div>
       ${navBtn('view:contacts', 'Danh bạ', ICONS.contacts, null, state.view === 'contacts')}
-      ${navBtn('view:templates', 'Mẫu thư HTML', ICONS.template, null, state.view === 'templates')}
+      ${navBtn('view:templates', 'Mẫu thư chuẩn', ICONS.template, null, state.view === 'templates')}
       ${navBtn('view:settings', 'Cài đặt & Bảo mật', ICONS.settings, null, state.view === 'settings')}
       ${state.user.can_admin ? navBtn('view:admin', 'Quản trị Ban', ICONS.admin, null, state.view === 'admin') : ''}
       <a class="nav-item" href="/verified" target="_blank" rel="noopener">${ICONS.shield}<span>Xác minh danh tính</span></a>
@@ -352,10 +409,13 @@ function renderSidebar() {
       ${state.labels
         .map(
           l => `
-        <button class="nav-item ${state.view === 'mail' && state.labelId === l.id ? 'active' : ''}" data-label="${l.id}">
-          <span class="label-dot" style="background:${esc(l.color)}"></span>
-          <span>${esc(l.name)}</span>
-        </button>`
+        <div class="label-row">
+          <button class="nav-item ${state.view === 'mail' && state.labelId === l.id ? 'active' : ''}" data-label="${l.id}">
+            <span class="label-dot" style="background:${esc(l.color)}"></span>
+            <span>${esc(l.name)}</span>
+          </button>
+          <button class="label-del-btn" data-del-label="${l.id}" title="Xóa nhãn">×</button>
+        </div>`
         )
         .join('')}
 
@@ -387,7 +447,7 @@ function renderMailView() {
               d => `
           <div class="mail-row" data-draft-open="${d.id}">
             <div class="mail-sender">Nháp tới: ${esc((JSON.parse(d.to_json || '[]') || []).join(', ') || '(Chưa chọn người nhận)')}</div>
-            <div class="mail-date">${fmtDate(d.updated_at)}</div>
+            <div class="mail-date">${fmtDate(d.updated_at)} <button type="button" class="btn btn-sm btn-danger" data-draft-del="${d.id}" style="padding:2px 6px;margin-left:6px;">Xóa</button></div>
             <div class="mail-subj">${esc(d.subject || '(Không có tiêu đề)')}</div>
             <div class="mail-prev">${esc((d.body_text || '').slice(0, 110))}</div>
           </div>`
@@ -421,19 +481,32 @@ function renderMailView() {
           <button class="btn btn-sm btn-primary" id="btn-reply">Trả lời</button>
           <button class="btn btn-sm btn-outline" id="btn-forward">Chuyển tiếp</button>
           <button class="btn btn-sm btn-outline" id="btn-star">${msg.is_starred ? 'Bỏ sao' : 'Gắn sao'}</button>
+          <button class="btn btn-sm btn-outline" id="btn-unread">Đánh dấu chưa đọc</button>
           <button class="btn btn-sm btn-outline" id="btn-archive">Lưu trữ</button>
+          ${msg.folder !== 'spam' ? '<button class="btn btn-sm btn-outline" id="btn-spam">Báo thư rác</button>' : ''}
           ${msg.direction === 'outbound' && !msg.recalled_at ? `<button class="btn btn-sm btn-outline" id="btn-recall">${ICONS.undo} Thu hồi thư</button>` : ''}
           <button class="btn btn-sm btn-danger" id="btn-delete">${msg.folder === 'trash' ? 'Xóa vĩnh viễn' : 'Chuyển thùng rác'}</button>
         </div>
         <h2 class="reader-subj">${esc(msg.subject)}</h2>
+        <div class="msg-labels-bar">
+          ${(msg.labels || []).map(l => `<span class="badge" style="border:1px solid ${esc(l.color)};color:${esc(l.color)};">${esc(l.name)} <button type="button" data-rm-msg-label="${l.id}" style="border:0;background:none;cursor:pointer;color:inherit;padding:0 2px;">×</button></span>`).join('')}
+          ${
+            state.labels.length
+              ? `<select class="select" id="select-add-label" style="width:auto;padding:4px 8px;font-size:12px;">
+                  <option value="">+ Gắn nhãn...</option>
+                  ${state.labels.map(l => `<option value="${l.id}">${esc(l.name)}</option>`).join('')}
+                </select>`
+              : ''
+          }
+        </div>
         <div class="reader-meta">
           <div><strong>Từ:</strong> ${esc(msg.sender)}</div>
           <div><strong>Tới:</strong> ${esc((msg.recipients || []).join(', '))}</div>
           ${msg.cc?.length ? `<div><strong>Cc:</strong> ${esc(msg.cc.join(', '))}</div>` : ''}
-          <div><strong>Thời gian:</strong> ${fmtDate(msg.received_at || msg.sent_at || msg.created_at)} · <span class="badge">${esc(msg.status)}</span></div>
+          <div><strong>Thời gian:</strong> ${fmtDate(msg.received_at || msg.sent_at || msg.created_at)} · <span class="badge">${esc(labelStatus(msg.status))}</span></div>
           ${msg.recalled_at ? `<div class="badge badge-err" style="width:fit-content;margin-top:4px;">Đã thu hồi lúc ${fmtDate(msg.recalled_at)}</div>` : ''}
         </div>
-        <div class="reader-body">${msg.html || ''}</div>
+        <iframe class="reader-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="Nội dung thư" srcdoc="${esc(buildSandboxedDoc(msg.html || ''))}"></iframe>
         ${
           msg.attachments?.length
             ? `<div class="att-list">
@@ -515,7 +588,7 @@ function renderTemplatesView() {
   return `
     <div class="panel-scroll">
       <div class="panel-head">
-        <h2>Mẫu thư HTML chuẩn Nhà Hán Ngữ</h2>
+        <h2>Mẫu thư chuẩn Nhà Hán Ngữ</h2>
       </div>
       <div class="grid-2">
         ${state.templates
@@ -542,7 +615,7 @@ function renderTemplatesView() {
             <div class="field"><label>Tên mẫu</label><input class="input" name="name" required placeholder="Ví dụ: Thư thông báo lịch sinh hoạt"></div>
             <div class="field"><label>Tiêu đề mặc định</label><input class="input" name="subject" placeholder="[Nhà Hán Ngữ] ..."></div>
           </div>
-          <div class="field"><label>Nội dung HTML</label><textarea class="textarea" name="body_html" required placeholder="<p>Kính gửi...</p>"></textarea></div>
+          <div class="field"><label>Nội dung mẫu thư</label><textarea class="textarea" name="body_html" required placeholder="<p>Kính gửi...</p>"></textarea></div>
           <button class="btn btn-primary" type="submit">Lưu mẫu thư</button>
         </form>
       </div>
@@ -559,7 +632,7 @@ function renderSettingsView() {
 
       <div class="grid-2">
         <div class="card">
-          <h3>Xác thực 2 lớp (MFA / TOTP)</h3>
+          <h3>Xác thực 2 lớp</h3>
           <p style="color:var(--muted);margin-top:0;">Trạng thái hiện tại: <strong class="badge ${state.user.mfa_enabled ? 'badge-ok' : 'badge-warn'}">${state.user.mfa_enabled ? 'Đang bật' : 'Chưa bật'}</strong></p>
           ${
             state.user.mfa_enabled
@@ -595,7 +668,7 @@ function renderSettingsView() {
       </div>
 
       <div class="card">
-        <h3>Trả lời tự động (Auto-reply)</h3>
+        <h3>Trả lời tự động</h3>
         <form id="autoreply-form">
           <div class="field">
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
@@ -603,7 +676,11 @@ function renderSettingsView() {
             </label>
           </div>
           <div class="field"><label>Tiêu đề phản hồi</label><input class="input" name="subject" value="${esc(ar.subject || 'Xác nhận đã tiếp nhận thư — Nhà Hán Ngữ')}"></div>
-          <div class="field"><label>Nội dung phản hồi (HTML)</label><textarea class="textarea" name="body_html">${esc(ar.body_html || '')}</textarea></div>
+          <div class="grid-2">
+            <div class="field"><label>Áp dụng từ ngày/giờ (tùy chọn)</label><input class="input" type="datetime-local" name="start_at" value="${esc((ar.start_at || '').slice(0, 16))}"></div>
+            <div class="field"><label>Đến ngày/giờ (tùy chọn)</label><input class="input" type="datetime-local" name="end_at" value="${esc((ar.end_at || '').slice(0, 16))}"></div>
+          </div>
+          <div class="field"><label>Nội dung phản hồi</label><textarea class="textarea" name="body_html">${esc(ar.body_html || '')}</textarea></div>
           <button class="btn btn-primary" type="submit">Lưu cài đặt trả lời tự động</button>
         </form>
       </div>
@@ -613,7 +690,7 @@ function renderSettingsView() {
           <h3>Chữ ký cá nhân</h3>
           <form id="sig-form" style="margin-bottom:14px;">
             <div class="field"><label>Tên chữ ký</label><input class="input" name="name" required placeholder="Chữ ký công tác Nhà Hán Ngữ"></div>
-            <div class="field"><label>Nội dung chữ ký (HTML)</label><textarea class="textarea" name="content_html" required placeholder="<p><strong>Họ Tên</strong><br>Ban Chuyên môn — Nhà Hán Ngữ<br>Đơn vị thuộc Hệ sinh thái Sky First</p>"></textarea></div>
+            <div class="field"><label>Nội dung chữ ký</label><textarea class="textarea" name="content_html" required placeholder="<p><strong>Họ Tên</strong><br>Ban Chuyên môn — Nhà Hán Ngữ<br>Đơn vị thuộc Hệ sinh thái Sky First</p>"></textarea></div>
             <div class="field"><label><input type="checkbox" name="is_default" checked> Đặt làm chữ ký mặc định</label></div>
             <button class="btn btn-primary btn-sm" type="submit">Lưu chữ ký</button>
           </form>
@@ -661,6 +738,10 @@ function renderSettingsView() {
 function renderAdminView() {
   const ov = state.adminOverview || { stats: {}, departments: [], positions: [] };
   const isSuper = state.user.role === 'super_admin';
+  const canManageUsers = isSuper || (state.user.permissions || []).includes('admin.department.users');
+  const assignablePositions = isSuper
+    ? (ov.positions || [])
+    : (ov.positions || []).filter(p => Number(p.level_rank || 0) < Number(state.user.level_rank || 0));
 
   return `
     <div class="panel-scroll">
@@ -686,7 +767,9 @@ function renderAdminView() {
       ${
         state.adminTab === 'users'
           ? `
-        <div class="card">
+        ${
+          canManageUsers
+            ? `<div class="card">
           <h3>Cấp tài khoản &amp; hộp thư @nhahanngu.io.vn</h3>
           <form id="admin-create-user" class="grid-2">
             <div class="field"><label>Địa chỉ email</label><input class="input" name="email" type="email" required placeholder="thanhvien@nhahanngu.io.vn"></div>
@@ -703,33 +786,51 @@ function renderAdminView() {
             <div class="field">
               <label>Chức vụ</label>
               <select class="select" name="position_code">
-                ${(ov.positions || []).map(p => `<option value="${esc(p.code)}">${esc(p.name)}</option>`).join('')}
+                ${assignablePositions.map(p => `<option value="${esc(p.code)}">${esc(p.name)}</option>`).join('')}
               </select>
             </div>
             <div class="field"><label>Hạn mức hộp thư (MB)</label><input class="input" name="quota_mb" type="number" value="512" min="50" max="5120"></div>
+            ${
+              isSuper
+                ? `<div class="field">
+                    <label>Trạng thái xác minh danh tính</label>
+                    <select class="select" name="verified_status">
+                      <option value="verified">Đã xác minh</option>
+                      <option value="unverified" selected>Chưa xác minh</option>
+                      <option value="pending">Đang xét duyệt</option>
+                    </select>
+                  </div>`
+                : ''
+            }
             <div style="grid-column:1/-1;"><button class="btn btn-primary" type="submit">Tạo tài khoản</button></div>
           </form>
-        </div>
+        </div>`
+            : ''
+        }
 
         <div class="card">
           <div class="table-wrap">
             <table class="tbl">
-              <thead><tr><th>Họ tên &amp; Email</th><th>Ban</th><th>Chức vụ</th><th>Trạng thái</th><th>Thao tác</th></tr></thead>
+              <thead><tr><th>Họ tên &amp; Email</th><th>Ban</th><th>Chức vụ</th><th>Trạng thái</th><th>Xác minh</th><th>Thao tác</th></tr></thead>
               <tbody>
                 ${state.adminUsers
                   .map(
                     u => `<tr>
                   <td><strong>${esc(u.display_name)}</strong><div style="font-size:12px;color:var(--muted);">${esc(u.email)}</div></td>
                   <td>${esc(u.department_name || u.department_code)}</td>
-                  <td><span class="badge">${esc(u.position_name || u.position_code)}</span> ${u.role === 'super_admin' ? '<span class="badge badge-crimson">Super Admin</span>' : ''}</td>
+                  <td><span class="badge">${esc(u.position_name || u.position_code)}</span> ${u.role === 'super_admin' ? '<span class="badge badge-crimson">Quản trị cao nhất</span>' : ''}</td>
                   <td><span class="badge ${u.status === 'active' ? 'badge-ok' : 'badge-err'}">${u.status === 'active' ? 'Hoạt động' : 'Tạm khóa'}</span></td>
+                  <td><span class="badge ${u.verified_status === 'verified' ? 'badge-ok' : 'badge-warn'}">${esc(labelVerified(u.verified_status))}</span></td>
                   <td style="display:flex;gap:6px;flex-wrap:wrap;">
                     ${
-                      !u.is_env_admin
-                        ? `<button class="btn btn-sm btn-outline" data-user-toggle="${u.id}" data-status="${u.status}">${u.status === 'active' ? 'Khóa' : 'Mở khóa'}</button>
+                      u.is_env_admin
+                        ? '<span class="badge badge-crimson">Tài khoản gốc</span>'
+                        : canManageUsers
+                        ? `<button class="btn btn-sm btn-outline" data-user-edit="${u.id}">Sửa</button>
+                           <button class="btn btn-sm btn-outline" data-user-toggle="${u.id}" data-status="${u.status}">${u.status === 'active' ? 'Khóa' : 'Mở khóa'}</button>
                            <button class="btn btn-sm btn-outline" data-user-reset="${u.id}">Đặt lại MK</button>
                            ${isSuper ? `<button class="btn btn-sm btn-danger" data-user-del="${u.id}">Xóa</button>` : ''}`
-                        : '<span class="badge badge-crimson">Tài khoản gốc</span>'
+                        : '<span class="badge">Chỉ xem</span>'
                     }
                   </td>
                 </tr>`
@@ -751,7 +852,7 @@ function renderAdminView() {
             ${(ov.departments || [])
               .map(
                 d => `<div style="padding:10px 0;border-bottom:1px solid var(--line);">
-                <strong>${esc(d.name)}</strong> <span class="badge">${esc(d.code)}</span>
+                <strong>${esc(d.name)}</strong>
                 <div style="font-size:12.5px;color:var(--muted);margin-top:3px;">${esc(d.description || '')}</div>
               </div>`
               )
@@ -774,7 +875,7 @@ function renderAdminView() {
                 p => `<div style="padding:10px 0;border-bottom:1px solid var(--line);">
                 <strong>${esc(p.name)}</strong> <span class="badge badge-crimson">Cấp ${p.level_rank}</span>
                 <div style="font-size:12.5px;color:var(--muted);margin:3px 0 6px;">${esc(p.description || '')}</div>
-                <div style="display:flex;flex-wrap:wrap;gap:4px;">${(p.permissions || []).map(x => `<span class="badge">${esc(x)}</span>`).join('')}</div>
+                <div style="display:flex;flex-wrap:wrap;gap:4px;">${(p.permissions || []).map(x => `<span class="badge">${esc(labelPerm(x))}</span>`).join('')}</div>
               </div>`
               )
               .join('')}
@@ -787,7 +888,7 @@ function renderAdminView() {
         state.adminTab === 'domains'
           ? `
         <div class="card">
-          <h3>Tên miền &amp; Kiểm tra DNS (MX / SPF / DKIM / DMARC)</h3>
+          <h3>Tên miền &amp; Cấu hình xác thực thư</h3>
           ${
             isSuper
               ? `<form id="admin-domain-form" style="display:flex;gap:8px;margin-bottom:14px;">
@@ -804,10 +905,10 @@ function renderAdminView() {
                   .map(
                     d => `<tr>
                   <td><strong>${esc(d.domain)}</strong> ${d.is_primary ? '<span class="badge badge-crimson">Chính</span>' : ''}</td>
-                  <td><span class="badge ${d.mx_status === 'configured' ? 'badge-ok' : 'badge-warn'}">${esc(d.mx_status)}</span></td>
-                  <td><span class="badge ${d.spf_status === 'configured' ? 'badge-ok' : 'badge-warn'}">${esc(d.spf_status)}</span></td>
-                  <td><span class="badge ${d.dkim_status === 'configured' ? 'badge-ok' : 'badge-warn'}">${esc(d.dkim_status)}</span></td>
-                  <td><span class="badge ${d.dmarc_status === 'configured' ? 'badge-ok' : 'badge-warn'}">${esc(d.dmarc_status)}</span></td>
+                  <td><span class="badge ${d.mx_status === 'configured' ? 'badge-ok' : 'badge-warn'}">${esc(labelDns(d.mx_status))}</span></td>
+                  <td><span class="badge ${d.spf_status === 'configured' ? 'badge-ok' : 'badge-warn'}">${esc(labelDns(d.spf_status))}</span></td>
+                  <td><span class="badge ${d.dkim_status === 'configured' ? 'badge-ok' : 'badge-warn'}">${esc(labelDns(d.dkim_status))}</span></td>
+                  <td><span class="badge ${d.dmarc_status === 'configured' ? 'badge-ok' : 'badge-warn'}">${esc(labelDns(d.dmarc_status))}</span></td>
                   <td>${isSuper ? `<button class="btn btn-sm btn-outline" data-dom-check="${d.id}">Kiểm tra DNS</button>` : '—'}</td>
                 </tr>`
                   )
@@ -839,7 +940,7 @@ function renderAdminView() {
                     l => `<tr>
                   <td>${fmtDate(l.created_at)}</td>
                   <td>${esc(l.actor_email || 'Hệ thống')}</td>
-                  <td><span class="badge">${esc(l.action)}</span></td>
+                  <td><span class="badge">${esc(labelAudit(l.action))}</span></td>
                   <td>${esc(l.target_type || '')} ${esc(l.target_id || '')}</td>
                   <td>${esc(l.ip || '')}</td>
                 </tr>`
@@ -875,13 +976,13 @@ function renderComposeModal() {
             <div class="field">
               <label>Chèn mẫu thư Nhà Hán Ngữ</label>
               <select class="select" id="compose-tpl-select">
-                <option value="">— Chọn mẫu HTML —</option>
+                <option value="">— Chọn mẫu thư chuẩn —</option>
                 ${state.templates.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}
               </select>
             </div>
           </div>
           <div class="field">
-            <label>Nội dung thư (hỗ trợ HTML sạch)</label>
+            <label>Nội dung thư</label>
             <textarea class="textarea" name="html" style="min-height:210px;">${esc(c.html)}</textarea>
           </div>
           <div class="field">
@@ -894,6 +995,61 @@ function renderComposeModal() {
           <div class="modal-foot">
             <button class="btn btn-outline" type="button" id="btn-save-draft">Lưu nháp</button>
             <button class="btn btn-primary" type="submit">${ICONS.send} Gửi thư</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+}
+
+
+function renderAdminEditModal() {
+  const u = state.adminEditUser;
+  if (!u) return '';
+  const ov = state.adminOverview || { departments: [], positions: [] };
+  const isSuper = state.user.role === 'super_admin';
+  const assignablePositions = isSuper
+    ? (ov.positions || [])
+    : (ov.positions || []).filter(p => Number(p.level_rank || 0) < Number(state.user.level_rank || 0));
+  const quotaMb = Math.round(Number(u.quota_bytes || 536870912) / (1024 * 1024));
+  return `
+    <div class="modal-backdrop">
+      <div class="modal" style="max-width:520px;">
+        <div class="modal-head">
+          <h3>Cập nhật tài khoản</h3>
+          <button class="btn btn-sm btn-outline" id="btn-close-edit-user">${ICONS.close}</button>
+        </div>
+        <form id="admin-edit-user-form">
+          <div class="field"><label>Địa chỉ email</label><input class="input" value="${esc(u.email)}" disabled></div>
+          <div class="field"><label>Họ và tên</label><input class="input" name="display_name" value="${esc(u.display_name)}" required></div>
+          <div class="field">
+            <label>Ban công tác</label>
+            <select class="select" name="department_code" ${isSuper ? '' : 'disabled'}>
+              ${(ov.departments || []).map(d => `<option value="${esc(d.code)}" ${d.code === u.department_code ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label>Chức vụ</label>
+            <select class="select" name="position_code">
+              ${assignablePositions.map(p => `<option value="${esc(p.code)}" ${p.code === u.position_code ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field"><label>Hạn mức hộp thư (MB)</label><input class="input" name="quota_mb" type="number" value="${quotaMb}" min="50" max="5120"></div>
+          ${
+            isSuper
+              ? `<div class="field">
+                  <label>Trạng thái xác minh danh tính</label>
+                  <select class="select" name="verified_status">
+                    <option value="verified" ${u.verified_status === 'verified' ? 'selected' : ''}>Đã xác minh</option>
+                    <option value="unverified" ${!u.verified_status || u.verified_status === 'unverified' ? 'selected' : ''}>Chưa xác minh</option>
+                    <option value="pending" ${u.verified_status === 'pending' ? 'selected' : ''}>Đang xét duyệt</option>
+                    <option value="suspended" ${u.verified_status === 'suspended' ? 'selected' : ''}>Tạm đình chỉ</option>
+                  </select>
+                </div>`
+              : ''
+          }
+          <div class="modal-foot">
+            <button class="btn btn-outline" type="button" id="btn-cancel-edit-user">Hủy</button>
+            <button class="btn btn-primary" type="submit">Lưu thay đổi</button>
           </div>
         </form>
       </div>
@@ -930,7 +1086,7 @@ function renderApp() {
         <main class="content">${contentHtml}</main>
       </div>
     </div>
-    ${renderComposeModal()}`;
+    ${renderComposeModal()}${renderAdminEditModal()}`;
 }
 
 function render() {
@@ -1046,6 +1202,20 @@ function bindEvents() {
   document.querySelectorAll('[data-label]').forEach(btn => {
     btn.addEventListener('click', () => loadFolder('inbox', Number(btn.getAttribute('data-label'))));
   });
+  document.querySelectorAll('[data-del-label]').forEach(btn => {
+    btn.addEventListener('click', async e => {
+      e.stopPropagation();
+      if (!confirm('Xóa nhãn này?')) return;
+      try {
+        await api(`/api/labels/${btn.getAttribute('data-del-label')}`, { method: 'DELETE' });
+        if (state.labelId === Number(btn.getAttribute('data-del-label'))) state.labelId = null;
+        await refreshInit();
+        render();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+  });
 
   document.getElementById('btn-add-label')?.addEventListener('click', async () => {
     const name = prompt('Nhập tên nhãn mới:');
@@ -1075,6 +1245,19 @@ function bindEvents() {
     row.addEventListener('click', () => openMessage(Number(row.getAttribute('data-msg-id'))));
   });
 
+  document.querySelectorAll('[data-draft-del]').forEach(btn => {
+    btn.addEventListener('click', async e => {
+      e.stopPropagation();
+      try {
+        await api(`/api/drafts/${btn.getAttribute('data-draft-del')}`, { method: 'DELETE' });
+        toast('Đã xóa thư nháp.', 'ok');
+        await refreshInit();
+        await loadFolder('drafts');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+  });
   document.querySelectorAll('[data-draft-open]').forEach(row => {
     row.addEventListener('click', () => {
       const id = Number(row.getAttribute('data-draft-open'));
@@ -1119,12 +1302,47 @@ function bindEvents() {
     await api(`/api/messages/${m.id}`, { method: 'PATCH', body: JSON.stringify({ is_starred: !m.is_starred }) });
     await openMessage(m.id);
   });
+  document.getElementById('btn-unread')?.addEventListener('click', async () => {
+    const m = state.selectedMessage;
+    await api(`/api/messages/${m.id}`, { method: 'PATCH', body: JSON.stringify({ is_read: false }) });
+    toast('Đã đánh dấu chưa đọc.', 'ok');
+    await refreshInit();
+    await loadFolder(state.folder, state.labelId);
+  });
   document.getElementById('btn-archive')?.addEventListener('click', async () => {
     const m = state.selectedMessage;
     await api(`/api/messages/${m.id}`, { method: 'PATCH', body: JSON.stringify({ folder: 'archive' }) });
     toast('Đã chuyển vào Lưu trữ.', 'ok');
     await refreshInit();
     await loadFolder(state.folder);
+  });
+  document.getElementById('btn-spam')?.addEventListener('click', async () => {
+    const m = state.selectedMessage;
+    await api(`/api/messages/${m.id}`, { method: 'PATCH', body: JSON.stringify({ folder: 'spam' }) });
+    toast('Đã chuyển vào Thư rác.', 'ok');
+    await refreshInit();
+    await loadFolder(state.folder);
+  });
+  document.getElementById('select-add-label')?.addEventListener('change', async e => {
+    const labelId = Number(e.target.value);
+    if (!labelId || !state.selectedMessage) return;
+    try {
+      await api(`/api/messages/${state.selectedMessage.id}/labels`, { method: 'POST', body: JSON.stringify({ label_id: labelId }) });
+      await openMessage(state.selectedMessage.id);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  document.querySelectorAll('[data-rm-msg-label]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      if (!state.selectedMessage) return;
+      try {
+        await api(`/api/messages/${state.selectedMessage.id}/labels/${btn.getAttribute('data-rm-msg-label')}`, { method: 'DELETE' });
+        await openMessage(state.selectedMessage.id);
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
   });
   document.getElementById('btn-recall')?.addEventListener('click', async () => {
     const m = state.selectedMessage;
@@ -1182,6 +1400,14 @@ function bindEvents() {
   });
   document.querySelectorAll('[data-rm-att]').forEach(btn => {
     btn.addEventListener('click', () => {
+      const form = document.getElementById('compose-form');
+      if (form) {
+        state.compose.to = form.elements.to.value;
+        state.compose.cc = form.elements.cc.value;
+        state.compose.bcc = form.elements.bcc.value;
+        state.compose.subject = form.elements.subject.value;
+        state.compose.html = form.elements.html.value;
+      }
       state.compose.attachments.splice(Number(btn.getAttribute('data-rm-att')), 1);
       render();
     });
@@ -1311,11 +1537,16 @@ function bindEvents() {
     }
   });
   document.getElementById('btn-mfa-disable')?.addEventListener('click', async () => {
-    if (!confirm('Bạn có chắc muốn tắt xác thực 2 lớp?')) return;
-    await api('/api/settings/mfa/disable', { method: 'POST' });
-    await refreshInit();
-    toast('Đã tắt xác thực 2 lớp.', 'ok');
-    render();
+    const code = prompt('Nhập mã xác thực 6 số (hoặc mã khôi phục) để xác nhận tắt bảo mật 2 lớp:');
+    if (!code || !code.trim()) return;
+    try {
+      await api('/api/settings/mfa/disable', { method: 'POST', body: JSON.stringify({ code: code.trim() }) });
+      await refreshInit();
+      toast('Đã tắt xác thực 2 lớp.', 'ok');
+      render();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
   });
   document.getElementById('pwd-form')?.addEventListener('submit', async e => {
     e.preventDefault();
@@ -1338,6 +1569,8 @@ function bindEvents() {
           is_enabled: f.is_enabled.checked,
           subject: f.subject.value,
           body_html: f.body_html.value,
+          start_at: f.start_at?.value || null,
+          end_at: f.end_at?.value || null,
         }),
       });
       toast('Đã lưu trả lời tự động.', 'ok');
@@ -1410,6 +1643,35 @@ function bindEvents() {
     try {
       await api('/api/admin/users', { method: 'POST', body: JSON.stringify(fd) });
       toast('Đã tạo tài khoản và hộp thư mới.', 'ok');
+      await loadAdminData();
+      render();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  document.querySelectorAll('[data-user-edit]').forEach(b => {
+    b.addEventListener('click', () => {
+      const id = Number(b.getAttribute('data-user-edit'));
+      state.adminEditUser = state.adminUsers.find(u => u.id === id) || null;
+      render();
+    });
+  });
+  document.getElementById('btn-close-edit-user')?.addEventListener('click', () => {
+    state.adminEditUser = null;
+    render();
+  });
+  document.getElementById('btn-cancel-edit-user')?.addEventListener('click', () => {
+    state.adminEditUser = null;
+    render();
+  });
+  document.getElementById('admin-edit-user-form')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (!state.adminEditUser) return;
+    const fd = Object.fromEntries(new FormData(e.target).entries());
+    try {
+      await api(`/api/admin/users/${state.adminEditUser.id}`, { method: 'PATCH', body: JSON.stringify(fd) });
+      state.adminEditUser = null;
+      toast('Đã cập nhật tài khoản.', 'ok');
       await loadAdminData();
       render();
     } catch (err) {

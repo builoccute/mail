@@ -195,3 +195,10 @@ table.tbl th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px
   .user-chip strong { display: none; }
   .panel-scroll, .mail-reader { padding: 14px; }
 }
+
+.reader-frame { width: 100%; min-height: 360px; height: 52vh; border: 1px solid var(--line); border-radius: 10px; background: #FFFFFF; display: block; }
+.label-row { display: flex; align-items: center; gap: 4px; }
+.label-row .nav-item { flex: 1; min-width: 0; }
+.label-del-btn { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 4px 6px; border-radius: 6px; font-size: 13px; }
+.label-del-btn:hover { background: var(--err-soft); color: var(--err); }
+.msg-labels-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 12px; }

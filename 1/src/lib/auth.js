@@ -58,7 +58,7 @@ export async function syncEnvAdminIfMatched(env, inputEmail, inputPassword) {
 
 export async function createSessionCookie(request, env, userId) {
   const token = randomToken(32);
-  const pepper = String(env.SESSION_PEPPER || '');
+  const pepper = String(env.SESSION_PEPPER || env.ATTACHMENT_SIGNING_SECRET || env.VERIFIED_SYNC_SECRET || '');
   const tokenHash = await sha256Hex(`${pepper}:${token}`);
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
   const ip = request.headers.get('CF-Connecting-IP') || '';
@@ -82,7 +82,7 @@ export async function getCurrentUser(request, env) {
   const cookies = parseCookies(request.headers.get('Cookie'));
   const token = cookies[SESSION_COOKIE];
   if (!token) return null;
-  const pepper = String(env.SESSION_PEPPER || '');
+  const pepper = String(env.SESSION_PEPPER || env.ATTACHMENT_SIGNING_SECRET || env.VERIFIED_SYNC_SECRET || '');
   const tokenHash = await sha256Hex(`${pepper}:${token}`);
   const row = await env.DB.prepare(
     `SELECT u.id, u.email, u.display_name, u.role, u.department_code, u.position_code, u.status,
@@ -136,7 +136,7 @@ export async function destroySession(request, env) {
   const cookies = parseCookies(request.headers.get('Cookie'));
   const token = cookies[SESSION_COOKIE];
   if (!token) return;
-  const pepper = String(env.SESSION_PEPPER || '');
+  const pepper = String(env.SESSION_PEPPER || env.ATTACHMENT_SIGNING_SECRET || env.VERIFIED_SYNC_SECRET || '');
   const tokenHash = await sha256Hex(`${pepper}:${token}`);
   await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
 }

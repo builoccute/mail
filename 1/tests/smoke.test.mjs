@@ -16,9 +16,9 @@ import { csvCell } from '../src/lib/http.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
-test('Cấu hình wrangler.jsonc & wrangler.toml khớp đúng D1 mail và R2 mailnhn', () => {
+test('Cấu hình wrangler.jsonc khớp đúng D1 mail và R2 mailnhn (không trùng wrangler.toml)', () => {
   const jsonc = JSON.parse(fs.readFileSync(path.join(ROOT, 'wrangler.jsonc'), 'utf8'));
-  const toml = fs.readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8');
+  assert.equal(fs.existsSync(path.join(ROOT, 'wrangler.toml')), false);
 
   assert.equal(jsonc.d1_databases[0].binding, 'DB');
   assert.equal(jsonc.d1_databases[0].database_name, 'mail');
@@ -29,9 +29,6 @@ test('Cấu hình wrangler.jsonc & wrangler.toml khớp đúng D1 mail và R2 ma
 
   assert.equal(jsonc.vars.SYSTEM_FROM_EMAIL, 'mail@nhahanngu.io.vn');
   assert.equal(jsonc.vars.VERIFIED_HUB_URL, 'https://mail.skyfirst.io.vn/verified');
-
-  assert.match(toml, /database_id\s*=\s*"df49ff7c-8148-4152-8c9c-ff525ad334fd"/);
-  assert.match(toml, /bucket_name\s*=\s*"mailnhn"/);
 });
 
 test('Nhận diện thương hiệu Nhà Hán Ngữ và quy tắc không dùng từ bảo trợ', () => {

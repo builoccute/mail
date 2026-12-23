@@ -149,14 +149,15 @@ export function generateRecoveryCodes(count = 8) {
 }
 
 export async function signAttachmentToken(secret, attachmentId, expiresUnix) {
+  if (!secret) return '';
   const payload = `att:${attachmentId}:${expiresUnix}`;
-  return hmacSha256Hex(secret || 'nhn-attachment-secret', payload);
+  return hmacSha256Hex(secret, payload);
 }
 
 export async function verifyAttachmentToken(secret, attachmentId, expiresUnix, token) {
-  if (!token || Number(expiresUnix) < Math.floor(Date.now() / 1000)) return false;
+  if (!secret || !token || Number(expiresUnix) < Math.floor(Date.now() / 1000)) return false;
   const expected = await signAttachmentToken(secret, attachmentId, expiresUnix);
-  return timingSafeEqualStr(expected, token);
+  return Boolean(expected) && timingSafeEqualStr(expected, token);
 }
 
 export async function checkLoginRateLimit(db, key, maxAttempts = 8, windowSec = 600) {
