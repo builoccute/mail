@@ -1,0 +1,1608 @@
+// ============================================================================
+// THƯ ĐIỆN TỬ NHÀ HÁN NGỮ — CLOUDFLARE WORKER ENTRY
+// Đơn vị thuộc Hệ sinh thái Sky First
+// Hạ tầng: Cloudflare Workers + D1 (mail) + R2 (mailnhn) + Resend API
+// ============================================================================
+
+import { BRAND, FOLDERS, getBrandConfig } from './config.js';
+import {
+  applySecurityHeaders,
+  badRequest,
+  bodyJson,
+  csvCell,
+  escapeHtml,
+  forbidden,
+  json,
+  notFound,
+  tooManyRequests,
+  unauthorized,
+} from './lib/http.js';
+import {
+  checkLoginRateLimit,
+  clearLoginLimit,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  hashPassword,
+  hmacSha256Hex,
+  isDangerousAttachmentName,
+  randomToken,
+  recordLoginFailure,
+  sanitizeFilename,
+  sha256Hex,
+  signAttachmentToken,
+  timingSafeEqualStr,
+  verifyAttachmentToken,
+  verifyPassword,
+  verifyTotpCode,
+} from './lib/security.js';
+import {
+  canAccessAdminPortal,
+  clearSessionCookie,
+  createSessionCookie,
+  destroySession,
+  getCurrentUser,
+  getEnvAdminCredentials,
+  hasPermission,
+  isSuperAdmin,
+  syncEnvAdminIfMatched,
+} from './lib/auth.js';
+import { deleteObject, deleteObjects, getObject, putObject } from './lib/r2-storage.js';
+import {
+  buildSimpleMime,
+  decodeRfc2047,
+  extractEmailAddress,
+  htmlToPlainText,
+  isValidEmail,
+  makePreview,
+  normalizeEmail,
+  parseRecipientList,
+  parseStoredMime,
+  plainTextToHtml,
+  sanitizeEmailHtml,
+} from './lib/mail.js';
+import { inspectDomainDns, sendViaResend } from './lib/transport.js';
+import { ensureSystemTemplates } from './lib/templates.js';
+import { redirectToVerifiedHub } from './lib/verified-bridge.js';
+
+let templatesBootstrapped = false;
+
+async function ensureBootstrapped(env) {
+  if (templatesBootstrapped) return;
+  try {
+    await ensureSystemTemplates(env.DB);
+    templatesBootstrapped = true;
+  } catch (err) {
+    console.warn('TEMPLATE_BOOTSTRAP_WARN', err?.message || err);
+  }
+}
+
+function getClientIp(request) {
+  return request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || '0.0.0.0';
+}
+
+async function audit(env, user, action, targetType = null, targetId = null, metadata = null, ip = '') {
+  try {
+    await env.DB.prepare(
+      `INSERT INTO audit_logs (user_id, actor_email, action, target_type, target_id, metadata_json, ip)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        user?.id || null,
+        user?.email || null,
+        action,
+        targetType,
+        targetId != null ? String(targetId) : null,
+        metadata ? JSON.stringify(metadata) : null,
+        ip || ''
+      )
+      .run();
+  } catch (err) {
+    console.warn('AUDIT_WRITE_WARN', err?.message || err);
+  }
+}
+
+async function notify(env, userId, title, body = '', type = 'system') {
+  try {
+    await env.DB.prepare(
+      'INSERT INTO notifications (user_id, type, title, body) VALUES (?, ?, ?, ?)'
+    ).bind(userId, type, title, body).run();
+  } catch (err) {
+    console.warn('NOTIFY_WRITE_WARN', err?.message || err);
+  }
+}
+
+async function getUserMailboxes(env, userId) {
+  const { results } = await env.DB.prepare(
+    'SELECT id, user_id, address, display_name, is_primary, is_active, created_at FROM mailboxes WHERE user_id = ? AND is_active = 1 ORDER BY is_primary DESC, id ASC'
+  ).bind(userId).all();
+  return results || [];
+}
+
+async function getStorageUsageBytes(env, userId) {
+  const row = await env.DB.prepare(
+    `SELECT COALESCE(SUM(m.raw_size), 0) AS mail_bytes,
+            COALESCE((SELECT SUM(a.size) FROM attachments a JOIN messages m2 ON m2.id = a.message_id JOIN mailboxes mb2 ON mb2.id = m2.mailbox_id WHERE mb2.user_id = ?), 0) AS att_bytes
+     FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id WHERE mb.user_id = ?`
+  ).bind(userId, userId).first();
+  return Number(row?.mail_bytes || 0) + Number(row?.att_bytes || 0);
+}
+
+async function buildMfaChallengeToken(env, userId, ip) {
+  const exp = Math.floor(Date.now() / 1000) + 300;
+  const secret = String(env.SESSION_PEPPER || env.ATTACHMENT_SIGNING_SECRET || 'nhn-mfa-challenge');
+  const sig = await hmacSha256Hex(secret, `mfa:${userId}:${exp}:${ip}`);
+  return `${userId}.${exp}.${sig}`;
+}
+
+async function verifyMfaChallengeToken(env, token, ip) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return null;
+  const [uidStr, expStr, sig] = parts;
+  const uid = Number(uidStr);
+  const exp = Number(expStr);
+  if (!uid || !exp || exp < Math.floor(Date.now() / 1000)) return null;
+  const secret = String(env.SESSION_PEPPER || env.ATTACHMENT_SIGNING_SECRET || 'nhn-mfa-challenge');
+  const expected = await hmacSha256Hex(secret, `mfa:${uid}:${exp}:${ip}`);
+  if (!timingSafeEqualStr(expected, sig)) return null;
+  return uid;
+}
+
+function base64ToUint8Array(b64) {
+  const clean = String(b64 || '').replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function uint8ArrayToBase64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+// ============================================================================
+// XỬ LÝ THƯ ĐẾN (CLOUDFLARE EMAIL ROUTING)
+// ============================================================================
+async function handleInboundEmail(message, env, ctx) {
+  await ensureBootstrapped(env);
+  const brand = getBrandConfig(env);
+  const recipient = normalizeEmail(message.to);
+  const sender = normalizeEmail(message.from);
+
+  let mailbox = await env.DB.prepare(
+    `SELECT mb.*, u.id AS uid, u.email AS user_email, u.status AS user_status, u.quota_bytes
+     FROM mailboxes mb JOIN users u ON u.id = mb.user_id
+     WHERE mb.address = ? AND mb.is_active = 1 AND u.status = 'active'`
+  ).bind(recipient).first();
+
+  if (!mailbox) {
+    mailbox = await env.DB.prepare(
+      `SELECT mb.*, u.id AS uid, u.email AS user_email, u.status AS user_status, u.quota_bytes
+       FROM aliases al JOIN mailboxes mb ON mb.id = al.mailbox_id JOIN users u ON u.id = mb.user_id
+       WHERE al.address = ? AND al.is_active = 1 AND mb.is_active = 1 AND u.status = 'active'`
+    ).bind(recipient).first();
+  }
+
+  if (!mailbox) {
+    await env.DB.prepare(
+      'INSERT INTO inbound_receipts (message_id_header, sender, recipient, status) VALUES (?, ?, ?, ?)'
+    ).bind(message.headers?.get('message-id') || null, sender, recipient, 'rejected_unknown_mailbox').run();
+    if (typeof message.setReject === 'function') message.setReject('Địa chỉ hộp thư không tồn tại.');
+    return;
+  }
+
+  const rawBuf = new Uint8Array(await new Response(message.raw).arrayBuffer());
+  const parsed = await parseStoredMime(rawBuf);
+  const subject = parsed.subject || '(Không có tiêu đề)';
+  const preview = makePreview(parsed.text || htmlToPlainText(parsed.html));
+  const msgIdHeader = parsed.messageId || message.headers?.get('message-id') || `<in-${crypto.randomUUID()}@${brand.primaryDomain}>`;
+  const threadKey = (parsed.inReplyTo || subject.replace(/^(re|fwd|fw):\s*/i, '').trim() || msgIdHeader).slice(0, 180);
+
+  // Áp dụng quy tắc lọc thư tự động
+  let targetFolder = 'inbox';
+  let actionStar = 0;
+  let actionRead = 0;
+  const { results: rules } = await env.DB.prepare(
+    'SELECT * FROM mail_rules WHERE user_id = ? AND is_active = 1 AND (mailbox_id IS NULL OR mailbox_id = ?)'
+  ).bind(mailbox.uid, mailbox.id).all();
+  for (const r of rules || []) {
+    const sMatch = !r.sender_contains || sender.includes(String(r.sender_contains).toLowerCase());
+    const subMatch = !r.subject_contains || subject.toLowerCase().includes(String(r.subject_contains).toLowerCase());
+    if (sMatch && subMatch) {
+      if (r.action_folder && FOLDERS.includes(r.action_folder)) targetFolder = r.action_folder;
+      if (r.action_star) actionStar = 1;
+      if (r.action_read) actionRead = 1;
+      break;
+    }
+  }
+
+  const storageKey = `mail/${mailbox.id}/in/${Date.now()}-${randomToken(8)}.eml`;
+  await putObject(env, storageKey, rawBuf, { contentType: 'message/rfc822' });
+
+  const nowIso = new Date().toISOString();
+  const insertRes = await env.DB.prepare(
+    `INSERT INTO messages (mailbox_id, direction, folder, message_id_header, thread_key, sender, recipients_json, cc_json, subject, preview, storage_key, raw_size, is_read, is_starred, status, received_at)
+     VALUES (?, 'inbound', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)`
+  )
+    .bind(
+      mailbox.id,
+      targetFolder,
+      msgIdHeader,
+      threadKey,
+      sender,
+      JSON.stringify([recipient]),
+      JSON.stringify((parsed.cc || []).map(c => c.address).filter(Boolean)),
+      subject,
+      preview,
+      storageKey,
+      rawBuf.byteLength,
+      actionRead,
+      actionStar,
+      nowIso
+    )
+    .run();
+
+  const messageId = insertRes.meta.last_row_id;
+
+  // Lưu đính kèm an toàn vào R2
+  for (const att of parsed.attachments || []) {
+    const filename = sanitizeFilename(att.filename || 'tep-dinh-kem');
+    if (isDangerousAttachmentName(filename)) continue;
+    const content = att.content instanceof Uint8Array ? att.content : new Uint8Array(att.content || []);
+    if (content.byteLength > brand.maxAttachmentBytes) continue;
+    const attKey = `att/${mailbox.id}/${messageId}/${randomToken(8)}-${filename}`;
+    const digest = await sha256Hex(content);
+    await putObject(env, attKey, content, {
+      contentType: att.mimeType || 'application/octet-stream',
+      contentDisposition: `attachment; filename="${filename}"`,
+    });
+    await env.DB.prepare(
+      'INSERT INTO attachments (message_id, filename, content_type, size, storage_key, sha256) VALUES (?, ?, ?, ?, ?, ?)'
+    ).bind(messageId, filename, att.mimeType || 'application/octet-stream', content.byteLength, attKey, digest).run();
+  }
+
+  await env.DB.prepare(
+    'INSERT INTO inbound_receipts (message_id_header, sender, recipient, status) VALUES (?, ?, ?, ?)'
+  ).bind(msgIdHeader, sender, recipient, 'delivered').run();
+
+  // Xử lý thông báo và trả lời tự động (Auto-reply) ở nền
+  const postTasks = async () => {
+    await notify(env, mailbox.uid, `Thư mới từ ${sender}`, subject, 'mail');
+    await maybeSendAutoReply(env, mailbox, sender, subject, messageId);
+  };
+  if (ctx?.waitUntil) ctx.waitUntil(postTasks());
+  else await postTasks();
+}
+
+async function maybeSendAutoReply(env, mailbox, senderEmail, originalSubject, messageId) {
+  const brand = getBrandConfig(env);
+  if (!isValidEmail(senderEmail)) return;
+  if (senderEmail === mailbox.address || senderEmail === brand.systemFromEmail) return;
+  if (/no-?reply|mailer-daemon|postmaster/i.test(senderEmail)) return;
+
+  const cfg = await env.DB.prepare(
+    'SELECT * FROM auto_reply_configs WHERE user_id = ? AND is_enabled = 1'
+  ).bind(mailbox.uid).first();
+  if (!cfg || !cfg.body_html) return;
+
+  const now = Date.now();
+  if (cfg.start_at && Date.parse(cfg.start_at) > now) return;
+  if (cfg.end_at && Date.parse(cfg.end_at) < now) return;
+
+  const recent = await env.DB.prepare(
+    "SELECT id FROM auto_reply_logs WHERE user_id = ? AND recipient = ? AND sent_at >= datetime('now', '-1 day') LIMIT 1"
+  ).bind(mailbox.uid, senderEmail).first();
+  if (recent) return;
+
+  const replySubject = cfg.subject || `Tự động phản hồi: ${originalSubject}`;
+  const cleanHtml = sanitizeEmailHtml(cfg.body_html);
+  const res = await sendViaResend(env, {
+    from: `${brand.name} <${brand.systemFromEmail}>`,
+    to: [senderEmail],
+    replyTo: mailbox.address,
+    subject: replySubject,
+    html: cleanHtml,
+    text: htmlToPlainText(cleanHtml),
+  });
+
+  if (res.ok) {
+    await env.DB.prepare(
+      'INSERT INTO auto_reply_logs (user_id, recipient, message_id) VALUES (?, ?, ?)'
+    ).bind(mailbox.uid, senderEmail, messageId).run();
+  }
+}
+
+// ============================================================================
+// XỬ LÝ HÀNG ĐỢI GỬI LẠI (CRON)
+// ============================================================================
+async function processSendQueue(env) {
+  const brand = getBrandConfig(env);
+  const { results: items } = await env.DB.prepare(
+    `SELECT * FROM send_queue
+     WHERE status IN ('queued', 'retrying')
+       AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+     ORDER BY id ASC LIMIT 10`
+  ).bind(new Date().toISOString()).all();
+
+  for (const item of items || []) {
+    const to = JSON.parse(item.to_json || '[]');
+    const cc = JSON.parse(item.cc_json || '[]');
+    const bcc = JSON.parse(item.bcc_json || '[]');
+    const result = await sendViaResend(env, {
+      from: item.from_address || `${brand.name} <${brand.systemFromEmail}>`,
+      to,
+      cc,
+      bcc,
+      subject: item.subject,
+      html: item.html_body || '',
+      text: item.text_body || '',
+    });
+
+    const attempts = Number(item.attempts || 0) + 1;
+    if (result.ok) {
+      await env.DB.prepare(
+        "UPDATE send_queue SET status = 'accepted', attempts = ?, provider_message_id = ?, last_error = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+      ).bind(attempts, result.providerMessageId, item.id).run();
+      if (item.message_id) {
+        await env.DB.prepare(
+          "UPDATE messages SET status = 'sent', provider_message_id = ? WHERE id = ?"
+        ).bind(result.providerMessageId, item.message_id).run();
+      }
+      await env.DB.prepare(
+        'INSERT INTO delivery_events (message_id, operation_id, event_type, recipient, detail) VALUES (?, ?, ?, ?, ?)'
+      ).bind(item.message_id, item.operation_id, 'accepted', to.join(', '), result.providerMessageId).run();
+    } else {
+      const nextStatus = result.status === 'retryable' && attempts < Number(item.max_attempts || 5) ? 'retrying' : 'failed';
+      const delayMs = Math.min(3600000, 60000 * Math.pow(2, attempts));
+      const nextAttempt = nextStatus === 'retrying' ? new Date(Date.now() + delayMs).toISOString() : null;
+      await env.DB.prepare(
+        'UPDATE send_queue SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+      ).bind(nextStatus, attempts, nextAttempt, result.error || 'Lỗi gửi thư', item.id).run();
+      if (item.message_id && nextStatus === 'failed') {
+        await env.DB.prepare("UPDATE messages SET status = 'failed' WHERE id = ?").bind(item.message_id).run();
+      }
+    }
+  }
+}
+
+// ============================================================================
+// ĐỊNH TUYẾN API CHÍNH
+// ============================================================================
+async function handleApi(request, env, ctx) {
+  await ensureBootstrapped(env);
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method;
+  const ip = getClientIp(request);
+  const brand = getBrandConfig(env);
+
+  // ---- Public health & brand metadata ----
+  if (path === '/api/health' && method === 'GET') {
+    return json({
+      ok: true,
+      brand: brand.name,
+      affiliation: brand.affiliation,
+      domain: brand.primaryDomain,
+      verified_hub: brand.verifiedHubUrl,
+      admin_configured: getEnvAdminCredentials(env).configured,
+    });
+  }
+
+  // ---- Đăng nhập (hỗ trợ TK_ADMIN/MK_ADMIN + tài khoản D1 + MFA TOTP) ----
+  if (path === '/api/auth/login' && method === 'POST') {
+    const body = await bodyJson(request).catch(() => null);
+    if (!body) return badRequest('Dữ liệu đăng nhập không hợp lệ.');
+    const email = normalizeEmail(body.email);
+    const password = String(body.password || '');
+    if (!isValidEmail(email) || !password) return badRequest('Vui lòng nhập đầy đủ email và mật khẩu.');
+
+    const rateKey = `login:${ip}:${email}`;
+    const limit = await checkLoginRateLimit(env.DB, rateKey);
+    if (!limit.allowed) return tooManyRequests('Bạn đã nhập sai nhiều lần. Vui lòng thử lại sau 10 phút.');
+
+    // 1. Kiểm tra đồng bộ biến môi trường TK_ADMIN / MK_ADMIN
+    let user = await syncEnvAdminIfMatched(env, email, password);
+    if (!user) {
+      const candidate = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first();
+      if (candidate && candidate.status === 'active') {
+        const ok = await verifyPassword(password, candidate.password_salt, candidate.password_hash, candidate.password_iterations);
+        if (ok) user = candidate;
+      }
+    }
+
+    if (!user) {
+      await recordLoginFailure(env.DB, rateKey);
+      await env.DB.prepare(
+        'INSERT INTO login_history (email, success, ip, user_agent, note) VALUES (?, 0, ?, ?, ?)'
+      ).bind(email, ip, (request.headers.get('User-Agent') || '').slice(0, 200), 'invalid_credentials').run();
+      return unauthorized('Email hoặc mật khẩu không đúng.');
+    }
+
+    await clearLoginLimit(env.DB, rateKey);
+
+    if (user.mfa_enabled && user.mfa_secret) {
+      const challenge = await buildMfaChallengeToken(env, user.id, ip);
+      return json({ ok: true, mfaRequired: true, challengeToken: challenge });
+    }
+
+    const { cookie } = await createSessionCookie(request, env, user.id);
+    await env.DB.prepare('UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?').bind(user.id).run();
+    await env.DB.prepare(
+      'INSERT INTO login_history (user_id, email, success, ip, user_agent) VALUES (?, ?, 1, ?, ?)'
+    ).bind(user.id, user.email, ip, (request.headers.get('User-Agent') || '').slice(0, 200)).run();
+    await audit(env, user, 'auth.login', 'user', user.id, { method: user.is_env_admin ? 'env_admin' : 'password' }, ip);
+
+    return json({ ok: true, user: { id: user.id, email: user.email, display_name: user.display_name, role: user.role } }, 200, {
+      'Set-Cookie': cookie,
+    });
+  }
+
+  // ---- Xác minh bước 2 MFA (TOTP hoặc mã khôi phục) ----
+  if (path === '/api/auth/mfa/verify' && method === 'POST') {
+    const body = await bodyJson(request).catch(() => null);
+    if (!body) return badRequest('Dữ liệu không hợp lệ.');
+    const uid = await verifyMfaChallengeToken(env, body.challengeToken, ip);
+    if (!uid) return unauthorized('Phiên xác minh 2 lớp đã hết hạn. Vui lòng đăng nhập lại.');
+
+    const user = await env.DB.prepare('SELECT * FROM users WHERE id = ? AND status = "active"').bind(uid).first();
+    if (!user || !user.mfa_secret) return unauthorized('Tài khoản không hợp lệ.');
+
+    const code = String(body.code || '').trim();
+    let passed = await verifyTotpCode(user.mfa_secret, code);
+    let usedRecovery = false;
+
+    if (!passed) {
+      let codes = [];
+      try { codes = JSON.parse(user.mfa_recovery_codes_json || '[]'); } catch { codes = []; }
+      const idx = codes.findIndex(c => timingSafeEqualStr(c, code.toUpperCase()));
+      if (idx >= 0) {
+        codes.splice(idx, 1);
+        await env.DB.prepare('UPDATE users SET mfa_recovery_codes_json = ? WHERE id = ?').bind(JSON.stringify(codes), user.id).run();
+        passed = true;
+        usedRecovery = true;
+      }
+    }
+
+    if (!passed) return unauthorized('Mã xác thực 2 lớp không đúng.');
+
+    const { cookie } = await createSessionCookie(request, env, user.id);
+    await env.DB.prepare('UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?').bind(user.id).run();
+    await audit(env, user, 'auth.login.mfa', 'user', user.id, { usedRecovery }, ip);
+    return json({ ok: true, usedRecovery }, 200, { 'Set-Cookie': cookie });
+  }
+
+  if (path === '/api/auth/logout' && method === 'POST') {
+    const user = await getCurrentUser(request, env);
+    await destroySession(request, env);
+    if (user) await audit(env, user, 'auth.logout', 'user', user.id, null, ip);
+    return json({ ok: true }, 200, { 'Set-Cookie': clearSessionCookie(request) });
+  }
+
+  // ---- Tải đính kèm qua chữ ký URL ----
+  const attMatch = path.match(/^\/api\/attachments\/(\d+)\/download$/);
+  if (attMatch && method === 'GET') {
+    const attId = Number(attMatch[1]);
+    const exp = Number(url.searchParams.get('exp') || 0);
+    const sig = url.searchParams.get('sig') || '';
+    const secret = String(env.ATTACHMENT_SIGNING_SECRET || env.SESSION_PEPPER || 'nhn-attachment-secret');
+    let authorized = await verifyAttachmentToken(secret, attId, exp, sig);
+    if (!authorized) {
+      const u = await getCurrentUser(request, env);
+      if (u) {
+        const owns = await env.DB.prepare(
+          `SELECT a.id FROM attachments a JOIN messages m ON m.id = a.message_id JOIN mailboxes mb ON mb.id = m.mailbox_id
+           WHERE a.id = ? AND mb.user_id = ?`
+        ).bind(attId, u.id).first();
+        authorized = Boolean(owns);
+      }
+    }
+    if (!authorized) return unauthorized('Liên kết tải tệp không hợp lệ hoặc đã hết hạn.');
+
+    const att = await env.DB.prepare('SELECT * FROM attachments WHERE id = ?').bind(attId).first();
+    if (!att) return notFound('Không tìm thấy tệp đính kèm.');
+    const obj = await getObject(env, att.storage_key);
+    if (!obj) return notFound('Tệp không còn tồn tại trong kho lưu trữ.');
+    const safeName = sanitizeFilename(att.filename);
+    return applySecurityHeaders(
+      new Response(obj.body, {
+        status: 200,
+        headers: {
+          'Content-Type': att.content_type || 'application/octet-stream',
+          'Content-Disposition': `attachment; filename="${safeName}"`,
+          'Cache-Control': 'private, max-age=300',
+        },
+      })
+    );
+  }
+
+  // ============================================================================
+  // YÊU CẦU ĐĂNG NHẬP CHO TOÀN BỘ API BÊN DƯỚI
+  // ============================================================================
+  const user = await getCurrentUser(request, env);
+  if (!user) return unauthorized();
+
+  const mailboxes = await getUserMailboxes(env, user.id);
+  const mailboxIds = mailboxes.map(m => m.id);
+  const primaryMailbox = mailboxes[0] || null;
+
+  // ---- Khởi động nhanh 1 vòng gọi (/api/init) ----
+  if (path === '/api/init' && method === 'GET') {
+    const pref = (await env.DB.prepare('SELECT * FROM user_preferences WHERE user_id = ?').bind(user.id).first()) || {
+      theme: 'light',
+      density: 'comfortable',
+      reading_pane: 'right',
+    };
+    const counts = { inbox: 0, sent: 0, drafts: 0, starred: 0, archive: 0, spam: 0, trash: 0, unread_inbox: 0 };
+    if (mailboxIds.length) {
+      const ph = mailboxIds.map(() => '?').join(',');
+      const { results: folderRows } = await env.DB.prepare(
+        `SELECT folder, COUNT(*) AS total, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread
+         FROM messages WHERE mailbox_id IN (${ph}) GROUP BY folder`
+      ).bind(...mailboxIds).all();
+      for (const r of folderRows || []) {
+        if (r.folder in counts) counts[r.folder] = Number(r.total || 0);
+        if (r.folder === 'inbox') counts.unread_inbox = Number(r.unread || 0);
+      }
+      const starRow = await env.DB.prepare(
+        `SELECT COUNT(*) AS c FROM messages WHERE mailbox_id IN (${ph}) AND is_starred = 1 AND folder != 'trash'`
+      ).bind(...mailboxIds).first();
+      counts.starred = Number(starRow?.c || 0);
+    }
+    const draftCount = await env.DB.prepare('SELECT COUNT(*) AS c FROM compose_drafts WHERE user_id = ?').bind(user.id).first();
+    counts.drafts = Number(draftCount?.c || 0);
+
+    const { results: labels } = await env.DB.prepare(
+      'SELECT id, name, color FROM labels WHERE user_id = ? ORDER BY name ASC'
+    ).bind(user.id).all();
+    const usedBytes = await getStorageUsageBytes(env, user.id);
+
+    return json({
+      ok: true,
+      brand: {
+        name: brand.name,
+        fullTitle: brand.fullTitle,
+        tagline: brand.tagline,
+        affiliation: brand.affiliation,
+        primaryDomain: brand.primaryDomain,
+        systemFromEmail: brand.systemFromEmail,
+        verifiedHubUrl: brand.verifiedHubUrl,
+        maxAttachmentBytes: brand.maxAttachmentBytes,
+      },
+      user: {
+        ...user,
+        can_admin: canAccessAdminPortal(user),
+      },
+      mailboxes,
+      preferences: pref,
+      counts,
+      labels: labels || [],
+      storage: { used_bytes: usedBytes, quota_bytes: user.quota_bytes },
+    });
+  }
+
+  // ---- Danh sách thư ----
+  if (path === '/api/messages' && method === 'GET') {
+    if (!mailboxIds.length) return json({ ok: true, messages: [] });
+    const folder = url.searchParams.get('folder') || 'inbox';
+    const q = String(url.searchParams.get('q') || '').trim();
+    const labelId = Number(url.searchParams.get('labelId') || 0);
+    const limit = Math.min(100, Math.max(10, Number(url.searchParams.get('limit') || 50)));
+    const ph = mailboxIds.map(() => '?').join(',');
+    const params = [...mailboxIds];
+    let where = `m.mailbox_id IN (${ph})`;
+
+    if (labelId > 0) {
+      where += ` AND EXISTS (SELECT 1 FROM message_labels ml WHERE ml.message_id = m.id AND ml.label_id = ?)`;
+      params.push(labelId);
+    } else if (folder === 'starred') {
+      where += ` AND m.is_starred = 1 AND m.folder != 'trash'`;
+    } else if (FOLDERS.includes(folder)) {
+      where += ` AND m.folder = ?`;
+      params.push(folder);
+    }
+
+    if (q) {
+      where += ` AND (m.subject LIKE ? OR m.sender LIKE ? OR m.preview LIKE ? OR m.recipients_json LIKE ?)`;
+      const like = `%${q}%`;
+      params.push(like, like, like, like);
+    }
+
+    params.push(limit);
+    const { results } = await env.DB.prepare(
+      `SELECT m.id, m.mailbox_id, m.direction, m.folder, m.sender, m.recipients_json, m.cc_json,
+              m.subject, m.preview, m.raw_size, m.is_read, m.is_starred, m.recalled_at, m.status,
+              m.sent_at, m.received_at, m.created_at,
+              (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count
+       FROM messages m
+       WHERE ${where}
+       ORDER BY m.id DESC LIMIT ?`
+    ).bind(...params).all();
+
+    return json({ ok: true, messages: results || [] });
+  }
+
+  // ---- Chi tiết thư ----
+  const msgDetailMatch = path.match(/^\/api\/messages\/(\d+)$/);
+  if (msgDetailMatch && method === 'GET') {
+    const id = Number(msgDetailMatch[1]);
+    if (!mailboxIds.length) return notFound();
+    const ph = mailboxIds.map(() => '?').join(',');
+    const msg = await env.DB.prepare(`SELECT * FROM messages WHERE id = ? AND mailbox_id IN (${ph})`).bind(id, ...mailboxIds).first();
+    if (!msg) return notFound('Không tìm thấy thư.');
+
+    if (!msg.is_read) {
+      await env.DB.prepare('UPDATE messages SET is_read = 1 WHERE id = ?').bind(id).run();
+      msg.is_read = 1;
+    }
+
+    let html = '';
+    let text = msg.preview || '';
+    const obj = await getObject(env, msg.storage_key).catch(() => null);
+    if (obj) {
+      const rawBytes = new Uint8Array(await obj.arrayBuffer());
+      const parsed = await parseStoredMime(rawBytes).catch(() => null);
+      if (parsed) {
+        html = parsed.html;
+        text = parsed.text;
+      } else {
+        text = new TextDecoder().decode(rawBytes);
+        html = plainTextToHtml(text);
+      }
+    } else {
+      html = plainTextToHtml(text);
+    }
+
+    const { results: atts } = await env.DB.prepare('SELECT id, filename, content_type, size, created_at FROM attachments WHERE message_id = ?').bind(id).all();
+    const secret = String(env.ATTACHMENT_SIGNING_SECRET || env.SESSION_PEPPER || 'nhn-attachment-secret');
+    const exp = Math.floor(Date.now() / 1000) + 1800;
+    const attachments = await Promise.all(
+      (atts || []).map(async a => ({
+        ...a,
+        download_url: `/api/attachments/${a.id}/download?exp=${exp}&sig=${await signAttachmentToken(secret, a.id, exp)}`,
+      }))
+    );
+
+    const { results: msgLabels } = await env.DB.prepare(
+      'SELECT l.id, l.name, l.color FROM labels l JOIN message_labels ml ON ml.label_id = l.id WHERE ml.message_id = ?'
+    ).bind(id).all();
+
+    return json({
+      ok: true,
+      message: {
+        ...msg,
+        recipients: JSON.parse(msg.recipients_json || '[]'),
+        cc: JSON.parse(msg.cc_json || '[]'),
+        html,
+        text,
+        attachments,
+        labels: msgLabels || [],
+      },
+    });
+  }
+
+  // ---- Cập nhật trạng thái thư (đọc, sao, chuyển thư mục, nhãn) ----
+  if (msgDetailMatch && method === 'PATCH') {
+    const id = Number(msgDetailMatch[1]);
+    const body = await bodyJson(request).catch(() => ({}));
+    if (!mailboxIds.length) return notFound();
+    const ph = mailboxIds.map(() => '?').join(',');
+    const msg = await env.DB.prepare(`SELECT id FROM messages WHERE id = ? AND mailbox_id IN (${ph})`).bind(id, ...mailboxIds).first();
+    if (!msg) return notFound();
+
+    const sets = [];
+    const vals = [];
+    if (typeof body.is_read === 'boolean') { sets.push('is_read = ?'); vals.push(body.is_read ? 1 : 0); }
+    if (typeof body.is_starred === 'boolean') { sets.push('is_starred = ?'); vals.push(body.is_starred ? 1 : 0); }
+    if (body.folder && FOLDERS.includes(body.folder)) { sets.push('folder = ?'); vals.push(body.folder); }
+    if (sets.length) {
+      await env.DB.prepare(`UPDATE messages SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, id).run();
+    }
+    if (Array.isArray(body.label_ids)) {
+      await env.DB.prepare('DELETE FROM message_labels WHERE message_id = ?').bind(id).run();
+      for (const lid of body.label_ids) {
+        const own = await env.DB.prepare('SELECT id FROM labels WHERE id = ? AND user_id = ?').bind(Number(lid), user.id).first();
+        if (own) await env.DB.prepare('INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?, ?)').bind(id, own.id).run();
+      }
+    }
+    return json({ ok: true });
+  }
+
+  // ---- Xóa thư (vào thùng rác hoặc xóa vĩnh viễn + dọn R2) ----
+  if (msgDetailMatch && method === 'DELETE') {
+    const id = Number(msgDetailMatch[1]);
+    if (!mailboxIds.length) return notFound();
+    const ph = mailboxIds.map(() => '?').join(',');
+    const msg = await env.DB.prepare(`SELECT * FROM messages WHERE id = ? AND mailbox_id IN (${ph})`).bind(id, ...mailboxIds).first();
+    if (!msg) return notFound();
+
+    const permanent = url.searchParams.get('permanent') === '1' || msg.folder === 'trash';
+    if (!permanent) {
+      await env.DB.prepare("UPDATE messages SET folder = 'trash' WHERE id = ?").bind(id).run();
+      return json({ ok: true, movedToTrash: true });
+    }
+    const { results: atts } = await env.DB.prepare('SELECT storage_key FROM attachments WHERE message_id = ?').bind(id).all();
+    await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(id).run();
+    await deleteObjects(env, [msg.storage_key, ...(atts || []).map(a => a.storage_key)]);
+    return json({ ok: true, deleted: true });
+  }
+
+  // ---- Gửi thư mới (Outbound qua Resend + nội bộ trực tiếp + lưu R2) ----
+  if (path === '/api/messages/send' && method === 'POST') {
+    if (!primaryMailbox) return badRequest('Tài khoản chưa được cấp hộp thư gửi.');
+    const body = await bodyJson(request, 25 * 1024 * 1024).catch(() => null);
+    if (!body) return badRequest('Nội dung thư quá lớn hoặc không hợp lệ.');
+
+    const to = parseRecipientList(body.to);
+    const cc = parseRecipientList(body.cc);
+    const bcc = parseRecipientList(body.bcc);
+    if (!to.length) return badRequest('Vui lòng nhập ít nhất một địa chỉ người nhận hợp lệ.');
+
+    const subject = String(body.subject || '').trim() || '(Không có tiêu đề)';
+    const rawHtml = body.html ? sanitizeEmailHtml(body.html) : plainTextToHtml(body.text || '');
+    const textBody = String(body.text || '').trim() || htmlToPlainText(rawHtml);
+
+    const fromMb = mailboxes.find(m => m.id === Number(body.mailbox_id)) || primaryMailbox;
+    const fromHeader = `${fromMb.display_name || user.display_name} <${fromMb.address}>`;
+
+    // Kiểm tra đính kèm
+    const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
+    const preparedAtts = [];
+    let totalAttBytes = 0;
+    for (const a of rawAttachments) {
+      const filename = sanitizeFilename(a.filename || 'tep-dinh-kem');
+      if (isDangerousAttachmentName(filename)) {
+        return badRequest(`Tệp "${filename}" không được phép gửi vì lý do bảo mật.`);
+      }
+      const bytes = base64ToUint8Array(a.base64 || '');
+      if (bytes.byteLength > brand.maxAttachmentBytes) {
+        return badRequest(`Tệp "${filename}" vượt quá giới hạn dung lượng cho phép.`);
+      }
+      totalAttBytes += bytes.byteLength;
+      preparedAtts.push({
+        filename,
+        contentType: String(a.contentType || 'application/octet-stream'),
+        bytes,
+        base64: uint8ArrayToBase64(bytes),
+      });
+    }
+
+    const usedBytes = await getStorageUsageBytes(env, user.id);
+    if (usedBytes + totalAttBytes > user.quota_bytes) {
+      return badRequest('Dung lượng hộp thư đã đầy. Vui lòng dọn thùng rác hoặc liên hệ quản trị.');
+    }
+
+    const msgIdHeader = `<nhn-${crypto.randomUUID()}@${brand.primaryDomain}>`;
+    const mimeStr = buildSimpleMime({
+      from: fromHeader,
+      to,
+      cc,
+      subject,
+      text: textBody,
+      html: rawHtml,
+      messageId: msgIdHeader,
+    });
+    const mimeBytes = new TextEncoder().encode(mimeStr);
+    const storageKey = `mail/${fromMb.id}/out/${Date.now()}-${randomToken(8)}.eml`;
+    await putObject(env, storageKey, mimeBytes, { contentType: 'message/rfc822' });
+
+    const nowIso = new Date().toISOString();
+    const preview = makePreview(textBody);
+    const ins = await env.DB.prepare(
+      `INSERT INTO messages (mailbox_id, direction, folder, message_id_header, thread_key, sender, recipients_json, cc_json, bcc_json, subject, preview, storage_key, raw_size, is_read, status, sent_at)
+       VALUES (?, 'outbound', 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'sending', ?)`
+    )
+      .bind(
+        fromMb.id,
+        msgIdHeader,
+        subject.replace(/^(re|fwd|fw):\s*/i, '').trim().slice(0, 180) || msgIdHeader,
+        fromMb.address,
+        JSON.stringify(to),
+        JSON.stringify(cc),
+        JSON.stringify(bcc),
+        subject,
+        preview,
+        storageKey,
+        mimeBytes.byteLength,
+        nowIso
+      )
+      .run();
+    const sentMessageId = ins.meta.last_row_id;
+
+    for (const att of preparedAtts) {
+      const attKey = `att/${fromMb.id}/${sentMessageId}/${randomToken(8)}-${att.filename}`;
+      const digest = await sha256Hex(att.bytes);
+      await putObject(env, attKey, att.bytes, {
+        contentType: att.contentType,
+        contentDisposition: `attachment; filename="${att.filename}"`,
+      });
+      await env.DB.prepare(
+        'INSERT INTO attachments (message_id, filename, content_type, size, storage_key, sha256) VALUES (?, ?, ?, ?, ?, ?)'
+      ).bind(sentMessageId, att.filename, att.contentType, att.bytes.byteLength, attKey, digest).run();
+    }
+
+    // Giao thư nội bộ trực tiếp cho người nhận có hộp thư cùng hệ thống
+    const allRecipients = [...new Set([...to, ...cc, ...bcc])];
+    const externalRecipients = [];
+    for (const rcpt of allRecipients) {
+      const internalMb = await env.DB.prepare(
+        'SELECT mb.id, mb.user_id, mb.address FROM mailboxes mb JOIN users u ON u.id = mb.user_id WHERE mb.address = ? AND mb.is_active = 1 AND u.status = "active"'
+      ).bind(rcpt).first();
+
+      if (internalMb) {
+        const inKey = `mail/${internalMb.id}/in/${Date.now()}-${randomToken(8)}.eml`;
+        await putObject(env, inKey, mimeBytes, { contentType: 'message/rfc822' });
+        const inIns = await env.DB.prepare(
+          `INSERT INTO messages (mailbox_id, direction, folder, message_id_header, thread_key, sender, recipients_json, cc_json, subject, preview, storage_key, raw_size, is_read, status, received_at)
+           VALUES (?, 'inbound', 'inbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'received', ?)`
+        )
+          .bind(
+            internalMb.id,
+            msgIdHeader,
+            subject.replace(/^(re|fwd|fw):\s*/i, '').trim().slice(0, 180) || msgIdHeader,
+            fromMb.address,
+            JSON.stringify(to),
+            JSON.stringify(cc),
+            subject,
+            preview,
+            inKey,
+            mimeBytes.byteLength,
+            nowIso
+          )
+          .run();
+        const inMsgId = inIns.meta.last_row_id;
+        for (const att of preparedAtts) {
+          const aKey = `att/${internalMb.id}/${inMsgId}/${randomToken(8)}-${att.filename}`;
+          const digest = await sha256Hex(att.bytes);
+          await putObject(env, aKey, att.bytes, { contentType: att.contentType });
+          await env.DB.prepare(
+            'INSERT INTO attachments (message_id, filename, content_type, size, storage_key, sha256) VALUES (?, ?, ?, ?, ?, ?)'
+          ).bind(inMsgId, att.filename, att.contentType, att.bytes.byteLength, aKey, digest).run();
+        }
+        await notify(env, internalMb.user_id, `Thư mới từ ${fromMb.address}`, subject, 'mail');
+      } else {
+        externalRecipients.push(rcpt);
+      }
+    }
+
+    let deliveryStatus = 'sent';
+    let providerMessageId = null;
+    let deliveryNotice = 'Đã gửi thư thành công.';
+
+    if (externalRecipients.length > 0) {
+      const opId = `op_${randomToken(10)}`;
+      const extTo = to.filter(r => externalRecipients.includes(r));
+      const extCc = cc.filter(r => externalRecipients.includes(r));
+      const extBcc = bcc.filter(r => externalRecipients.includes(r));
+      const sendRes = await sendViaResend(env, {
+        from: fromHeader,
+        to: extTo.length ? extTo : externalRecipients,
+        cc: extTo.length ? extCc : [],
+        bcc: extTo.length ? extBcc : [],
+        replyTo: fromMb.address,
+        subject,
+        html: rawHtml,
+        text: textBody,
+        attachments: preparedAtts,
+      });
+
+      if (sendRes.ok) {
+        providerMessageId = sendRes.providerMessageId;
+        deliveryStatus = 'sent';
+        await env.DB.prepare(
+          'INSERT INTO delivery_events (message_id, operation_id, event_type, recipient, detail) VALUES (?, ?, ?, ?, ?)'
+        ).bind(sentMessageId, opId, 'accepted', externalRecipients.join(', '), providerMessageId).run();
+      } else if (sendRes.status === 'retryable') {
+        deliveryStatus = 'queued';
+        deliveryNotice = 'Thư đã lưu an toàn và đang chờ hệ thống tự động gửi lại.';
+        await env.DB.prepare(
+          `INSERT INTO send_queue (operation_id, user_id, mailbox_id, message_id, from_address, to_json, cc_json, bcc_json, subject, mime_storage_key, html_body, text_body, status, attempts, next_attempt_at, last_error)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'retrying', 1, ?, ?)`
+        )
+          .bind(
+            opId,
+            user.id,
+            fromMb.id,
+            sentMessageId,
+            fromHeader,
+            JSON.stringify(extTo.length ? extTo : externalRecipients),
+            JSON.stringify(extTo.length ? extCc : []),
+            JSON.stringify(extTo.length ? extBcc : []),
+            subject,
+            storageKey,
+            rawHtml,
+            textBody,
+            new Date(Date.now() + 120000).toISOString(),
+            sendRes.error
+          )
+          .run();
+      } else {
+        deliveryStatus = 'failed';
+        deliveryNotice = sendRes.error || 'Không thể gửi thư ra ngoài.';
+      }
+    }
+
+    await env.DB.prepare('UPDATE messages SET status = ?, provider_message_id = ? WHERE id = ?')
+      .bind(deliveryStatus, providerMessageId, sentMessageId)
+      .run();
+
+    if (body.draft_id) {
+      await env.DB.prepare('DELETE FROM compose_drafts WHERE id = ? AND user_id = ?').bind(Number(body.draft_id), user.id).run();
+    }
+
+    await audit(env, user, 'mail.send', 'message', sentMessageId, { to, subject, status: deliveryStatus }, ip);
+    return json({
+      ok: deliveryStatus !== 'failed',
+      message_id: sentMessageId,
+      status: deliveryStatus,
+      provider_message_id: providerMessageId,
+      notice: deliveryNotice,
+      error: deliveryStatus === 'failed' ? deliveryNotice : undefined,
+    }, deliveryStatus === 'failed' ? 502 : 200);
+  }
+
+  // ---- Thu hồi thư (Recall) ----
+  const recallMatch = path.match(/^\/api\/messages\/(\d+)\/recall$/);
+  if (recallMatch && method === 'POST') {
+    const id = Number(recallMatch[1]);
+    const body = await bodyJson(request).catch(() => ({}));
+    if (!mailboxIds.length) return notFound();
+    const ph = mailboxIds.map(() => '?').join(',');
+    const msg = await env.DB.prepare(
+      `SELECT * FROM messages WHERE id = ? AND mailbox_id IN (${ph}) AND direction = 'outbound'`
+    ).bind(id, ...mailboxIds).first();
+    if (!msg) return notFound('Chỉ có thể thu hồi thư do bạn đã gửi.');
+    if (msg.recalled_at) return badRequest('Thư này đã được thu hồi trước đó.');
+
+    const reason = String(body.reason || 'Người gửi đã yêu cầu thu hồi thư.').slice(0, 240);
+    const nowIso = new Date().toISOString();
+
+    // Thu hồi bản sao nội bộ trong hộp thư người nhận cùng hệ thống
+    let recalledCount = 0;
+    if (msg.message_id_header) {
+      const { results: copies } = await env.DB.prepare(
+        "SELECT id, mailbox_id, storage_key FROM messages WHERE message_id_header = ? AND direction = 'inbound'"
+      ).bind(msg.message_id_header).all();
+      for (const c of copies || []) {
+        await env.DB.prepare(
+          "UPDATE messages SET subject = ?, preview = '[Thư đã được người gửi thu hồi]', recalled_at = ?, recall_note = ?, folder = 'trash' WHERE id = ?"
+        ).bind(`[Đã thu hồi] ${msg.subject}`, nowIso, reason, c.id).run();
+        recalledCount++;
+      }
+    }
+
+    await env.DB.prepare(
+      'UPDATE messages SET recalled_at = ?, recall_note = ?, status = ? WHERE id = ?'
+    ).bind(nowIso, reason, 'recalled', msg.id).run();
+
+    await env.DB.prepare(
+      'INSERT INTO message_recalls (message_id, user_id, reason, recalled_count) VALUES (?, ?, ?, ?)'
+    ).bind(msg.id, user.id, reason, recalledCount).run();
+
+    await audit(env, user, 'mail.recall', 'message', msg.id, { recalledCount, reason }, ip);
+    return json({
+      ok: true,
+      recalled_count: recalledCount,
+      notice:
+        recalledCount > 0
+          ? `Đã thu hồi thành công ${recalledCount} bản thư nội bộ.`
+          : 'Đã đánh dấu thu hồi thư (lưu ý: thư gửi tới máy chủ ngoài không thể xóa trực tiếp khỏi hộp thư đối tác).',
+    });
+  }
+
+  // ---- Thư nháp (Drafts) ----
+  if (path === '/api/drafts' && method === 'GET') {
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM compose_drafts WHERE user_id = ? ORDER BY updated_at DESC'
+    ).bind(user.id).all();
+    return json({ ok: true, drafts: results || [] });
+  }
+  if (path === '/api/drafts' && method === 'POST') {
+    if (!primaryMailbox) return badRequest('Chưa có hộp thư.');
+    const body = await bodyJson(request).catch(() => ({}));
+    const to = parseRecipientList(body.to);
+    const cc = parseRecipientList(body.cc);
+    const bcc = parseRecipientList(body.bcc);
+    const subject = String(body.subject || '').slice(0, 300);
+    const bodyText = String(body.text || '');
+    const bodyHtml = body.html ? sanitizeEmailHtml(body.html) : '';
+
+    if (body.id) {
+      await env.DB.prepare(
+        `UPDATE compose_drafts SET to_json = ?, cc_json = ?, bcc_json = ?, subject = ?, body_text = ?, body_html = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND user_id = ?`
+      ).bind(JSON.stringify(to), JSON.stringify(cc), JSON.stringify(bcc), subject, bodyText, bodyHtml, Number(body.id), user.id).run();
+      return json({ ok: true, id: Number(body.id) });
+    }
+    const res = await env.DB.prepare(
+      `INSERT INTO compose_drafts (user_id, mailbox_id, to_json, cc_json, bcc_json, subject, body_text, body_html)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(user.id, primaryMailbox.id, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(bcc), subject, bodyText, bodyHtml).run();
+    return json({ ok: true, id: res.meta.last_row_id });
+  }
+  const draftMatch = path.match(/^\/api\/drafts\/(\d+)$/);
+  if (draftMatch && method === 'DELETE') {
+    await env.DB.prepare('DELETE FROM compose_drafts WHERE id = ? AND user_id = ?').bind(Number(draftMatch[1]), user.id).run();
+    return json({ ok: true });
+  }
+
+  // ---- Danh bạ (Contacts) ----
+  if (path === '/api/contacts' && method === 'GET') {
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM contacts WHERE owner_user_id = ? ORDER BY display_name ASC, email ASC'
+    ).bind(user.id).all();
+    return json({ ok: true, contacts: results || [] });
+  }
+  if (path === '/api/contacts' && method === 'POST') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const email = normalizeEmail(body.email);
+    if (!isValidEmail(email)) return badRequest('Địa chỉ email không hợp lệ.');
+    await env.DB.prepare(
+      `INSERT INTO contacts (owner_user_id, email, display_name, department_name, notes)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(owner_user_id, email) DO UPDATE SET
+         display_name = excluded.display_name,
+         department_name = excluded.department_name,
+         notes = excluded.notes,
+         updated_at = CURRENT_TIMESTAMP`
+    ).bind(user.id, email, String(body.display_name || '').trim(), String(body.department_name || '').trim(), String(body.notes || '').trim()).run();
+    return json({ ok: true });
+  }
+  const contactMatch = path.match(/^\/api\/contacts\/(\d+)$/);
+  if (contactMatch && method === 'DELETE') {
+    await env.DB.prepare('DELETE FROM contacts WHERE id = ? AND owner_user_id = ?').bind(Number(contactMatch[1]), user.id).run();
+    return json({ ok: true });
+  }
+
+  // ---- Nhãn (Labels) ----
+  if (path === '/api/labels' && method === 'POST') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const name = String(body.name || '').trim().slice(0, 40);
+    if (!name) return badRequest('Vui lòng nhập tên nhãn.');
+    const color = /^#[0-9a-fA-F]{6}$/.test(body.color || '') ? body.color : '#8B1E1E';
+    await env.DB.prepare('INSERT OR IGNORE INTO labels (user_id, name, color) VALUES (?, ?, ?)').bind(user.id, name, color).run();
+    return json({ ok: true });
+  }
+  const labelMatch = path.match(/^\/api\/labels\/(\d+)$/);
+  if (labelMatch && method === 'DELETE') {
+    await env.DB.prepare('DELETE FROM labels WHERE id = ? AND user_id = ?').bind(Number(labelMatch[1]), user.id).run();
+    return json({ ok: true });
+  }
+
+  // ---- Bộ lọc tự động (Mail Rules) ----
+  if (path === '/api/rules' && method === 'GET') {
+    const { results } = await env.DB.prepare('SELECT * FROM mail_rules WHERE user_id = ? ORDER BY id DESC').bind(user.id).all();
+    return json({ ok: true, rules: results || [] });
+  }
+  if (path === '/api/rules' && method === 'POST') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const name = String(body.name || '').trim();
+    if (!name) return badRequest('Vui lòng nhập tên quy tắc.');
+    const actionFolder = FOLDERS.includes(body.action_folder) ? body.action_folder : null;
+    await env.DB.prepare(
+      `INSERT INTO mail_rules (user_id, name, sender_contains, subject_contains, action_folder, action_star, action_read)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        user.id,
+        name.slice(0, 80),
+        String(body.sender_contains || '').trim().toLowerCase() || null,
+        String(body.subject_contains || '').trim() || null,
+        actionFolder,
+        body.action_star ? 1 : 0,
+        body.action_read ? 1 : 0
+      )
+      .run();
+    return json({ ok: true });
+  }
+  const ruleMatch = path.match(/^\/api\/rules\/(\d+)$/);
+  if (ruleMatch && method === 'DELETE') {
+    await env.DB.prepare('DELETE FROM mail_rules WHERE id = ? AND user_id = ?').bind(Number(ruleMatch[1]), user.id).run();
+    return json({ ok: true });
+  }
+
+  // ---- Chữ ký cá nhân (Signatures) ----
+  if (path === '/api/signatures' && method === 'GET') {
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM signatures WHERE user_id = ? ORDER BY is_default DESC, id DESC'
+    ).bind(user.id).all();
+    return json({ ok: true, signatures: results || [] });
+  }
+  if (path === '/api/signatures' && method === 'POST') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const name = String(body.name || '').trim().slice(0, 80);
+    if (!name) return badRequest('Vui lòng nhập tên chữ ký.');
+    const contentHtml = sanitizeEmailHtml(body.content_html || '');
+    const isDefault = body.is_default ? 1 : 0;
+    if (isDefault) {
+      await env.DB.prepare('UPDATE signatures SET is_default = 0 WHERE user_id = ?').bind(user.id).run();
+    }
+    if (body.id) {
+      await env.DB.prepare(
+        'UPDATE signatures SET name = ?, content_html = ?, is_default = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?'
+      ).bind(name, contentHtml, isDefault, Number(body.id), user.id).run();
+    } else {
+      await env.DB.prepare(
+        'INSERT INTO signatures (user_id, mailbox_id, name, content_html, is_default) VALUES (?, ?, ?, ?, ?)'
+      ).bind(user.id, primaryMailbox?.id || null, name, contentHtml, isDefault).run();
+    }
+    return json({ ok: true });
+  }
+  const sigMatch = path.match(/^\/api\/signatures\/(\d+)$/);
+  if (sigMatch && method === 'DELETE') {
+    await env.DB.prepare('DELETE FROM signatures WHERE id = ? AND user_id = ?').bind(Number(sigMatch[1]), user.id).run();
+    return json({ ok: true });
+  }
+
+  // ---- Trả lời tự động (Auto-reply) ----
+  if (path === '/api/auto-reply' && method === 'GET') {
+    const cfg = (await env.DB.prepare('SELECT * FROM auto_reply_configs WHERE user_id = ?').bind(user.id).first()) || {
+      is_enabled: 0,
+      subject: 'Xác nhận đã tiếp nhận thư — Nhà Hán Ngữ',
+      body_html: '<p>Cảm ơn bạn đã gửi thư tới Nhà Hán Ngữ (Đơn vị thuộc Hệ sinh thái Sky First). Tôi đã nhận được thư và sẽ phản hồi trong thời gian sớm nhất.</p>',
+      start_at: '',
+      end_at: '',
+    };
+    return json({ ok: true, config: cfg });
+  }
+  if (path === '/api/auto-reply' && method === 'PUT') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const cleanHtml = sanitizeEmailHtml(body.body_html || '');
+    await env.DB.prepare(
+      `INSERT INTO auto_reply_configs (user_id, mailbox_id, is_enabled, subject, body_html, start_at, end_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(user_id) DO UPDATE SET
+         is_enabled = excluded.is_enabled,
+         subject = excluded.subject,
+         body_html = excluded.body_html,
+         start_at = excluded.start_at,
+         end_at = excluded.end_at,
+         updated_at = CURRENT_TIMESTAMP`
+    )
+      .bind(
+        user.id,
+        primaryMailbox?.id || null,
+        body.is_enabled ? 1 : 0,
+        String(body.subject || 'Tự động phản hồi — Nhà Hán Ngữ').slice(0, 200),
+        cleanHtml,
+        body.start_at || null,
+        body.end_at || null
+      )
+      .run();
+    await audit(env, user, 'settings.auto_reply.updated', 'user', user.id, { enabled: Boolean(body.is_enabled) }, ip);
+    return json({ ok: true });
+  }
+
+  // ---- Mẫu thư HTML (Templates) ----
+  if (path === '/api/templates' && method === 'GET') {
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM mail_templates WHERE is_system = 1 OR owner_user_id = ? ORDER BY is_system DESC, id ASC'
+    ).bind(user.id).all();
+    return json({ ok: true, templates: results || [] });
+  }
+  if (path === '/api/templates' && method === 'POST') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const name = String(body.name || '').trim().slice(0, 100);
+    if (!name) return badRequest('Vui lòng nhập tên mẫu thư.');
+    const isShared = Boolean(body.is_system) && hasPermission(user, 'templates.manage');
+    await env.DB.prepare(
+      'INSERT INTO mail_templates (owner_user_id, name, category, subject, body_html, is_system) VALUES (?, ?, ?, ?, ?, ?)'
+    )
+      .bind(
+        isShared ? null : user.id,
+        name,
+        String(body.category || 'custom').slice(0, 40),
+        String(body.subject || '').slice(0, 250),
+        sanitizeEmailHtml(body.body_html || ''),
+        isShared ? 1 : 0
+      )
+      .run();
+    return json({ ok: true });
+  }
+  const tplMatch = path.match(/^\/api\/templates\/(\d+)$/);
+  if (tplMatch && method === 'DELETE') {
+    const tplId = Number(tplMatch[1]);
+    const tpl = await env.DB.prepare('SELECT * FROM mail_templates WHERE id = ?').bind(tplId).first();
+    if (!tpl) return notFound();
+    if (tpl.is_system && !isSuperAdmin(user)) return forbidden('Không thể xóa mẫu thư hệ thống.');
+    if (!tpl.is_system && tpl.owner_user_id !== user.id && !isSuperAdmin(user)) return forbidden();
+    await env.DB.prepare('DELETE FROM mail_templates WHERE id = ?').bind(tplId).run();
+    return json({ ok: true });
+  }
+
+  // ---- Cài đặt cá nhân, Đổi mật khẩu & MFA/2FA ----
+  if (path === '/api/settings/preferences' && method === 'PUT') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const theme = ['light', 'dark', 'system'].includes(body.theme) ? body.theme : 'light';
+    const density = ['comfortable', 'compact'].includes(body.density) ? body.density : 'comfortable';
+    await env.DB.prepare(
+      `INSERT INTO user_preferences (user_id, theme, density, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(user_id) DO UPDATE SET theme = excluded.theme, density = excluded.density, updated_at = CURRENT_TIMESTAMP`
+    ).bind(user.id, theme, density).run();
+    return json({ ok: true, theme, density });
+  }
+
+  if (path === '/api/settings/password' && method === 'POST') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const currentPassword = String(body.current_password || '');
+    const newPassword = String(body.new_password || '');
+    if (newPassword.length < 8) return badRequest('Mật khẩu mới cần tối thiểu 8 ký tự.');
+    const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first();
+    if (row.is_env_admin) {
+      return badRequest('Tài khoản quản trị cao nhất được đồng bộ từ biến môi trường MK_ADMIN trên Cloudflare.');
+    }
+    const ok = await verifyPassword(currentPassword, row.password_salt, row.password_hash, row.password_iterations);
+    if (!ok) return unauthorized('Mật khẩu hiện tại không đúng.');
+    const { salt, hash, iterations } = await hashPassword(newPassword);
+    await env.DB.prepare(
+      'UPDATE users SET password_salt = ?, password_hash = ?, password_iterations = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+    ).bind(salt, hash, iterations, user.id).run();
+    await audit(env, user, 'account.password.changed', 'user', user.id, null, ip);
+    return json({ ok: true });
+  }
+
+  if (path === '/api/settings/mfa/setup' && method === 'POST') {
+    const secret = generateTotpSecret();
+    const recoveryCodes = generateRecoveryCodes(8);
+    await env.DB.prepare(
+      'UPDATE users SET mfa_secret = ?, mfa_recovery_codes_json = ?, mfa_enabled = 0 WHERE id = ?'
+    ).bind(secret, JSON.stringify(recoveryCodes), user.id).run();
+    const issuer = encodeURIComponent(brand.name);
+    const label = encodeURIComponent(`${brand.name}:${user.email}`);
+    const otpauthUri = `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
+    return json({ ok: true, secret, otpauth_uri: otpauthUri, recovery_codes: recoveryCodes });
+  }
+
+  if (path === '/api/settings/mfa/enable' && method === 'POST') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const row = await env.DB.prepare('SELECT mfa_secret FROM users WHERE id = ?').bind(user.id).first();
+    if (!row?.mfa_secret) return badRequest('Chưa khởi tạo khóa bảo mật 2 lớp.');
+    const ok = await verifyTotpCode(row.mfa_secret, body.code);
+    if (!ok) return badRequest('Mã xác thực 6 số không đúng.');
+    await env.DB.prepare('UPDATE users SET mfa_enabled = 1 WHERE id = ?').bind(user.id).run();
+    await audit(env, user, 'account.mfa.enabled', 'user', user.id, null, ip);
+    return json({ ok: true });
+  }
+
+  if (path === '/api/settings/mfa/disable' && method === 'POST') {
+    await env.DB.prepare('UPDATE users SET mfa_enabled = 0, mfa_secret = NULL, mfa_recovery_codes_json = "[]" WHERE id = ?').bind(user.id).run();
+    await audit(env, user, 'account.mfa.disabled', 'user', user.id, null, ip);
+    return json({ ok: true });
+  }
+
+  // ============================================================================
+  // KHU VỰC QUẢN TRỊ (/api/admin/*) — PHÂN QUYỀN THEO BAN & CHỨC VỤ
+  // ============================================================================
+  if (path.startsWith('/api/admin/')) {
+    if (!canAccessAdminPortal(user)) return forbidden('Chỉ Ban Điều hành hoặc cấp quản lý Ban mới được truy cập.');
+    const superFlag = isSuperAdmin(user);
+
+    // ---- Tổng quan quản trị ----
+    if (path === '/api/admin/overview' && method === 'GET') {
+      const { results: departments } = await env.DB.prepare('SELECT * FROM departments ORDER BY sort_order ASC, id ASC').all();
+      const { results: positions } = await env.DB.prepare('SELECT * FROM department_positions ORDER BY level_rank DESC').all();
+      const userCount = superFlag
+        ? await env.DB.prepare('SELECT COUNT(*) AS c FROM users').first()
+        : await env.DB.prepare('SELECT COUNT(*) AS c FROM users WHERE department_code = ?').bind(user.department_code).first();
+      const msgCount = await env.DB.prepare('SELECT COUNT(*) AS c FROM messages').first();
+      const domCount = await env.DB.prepare('SELECT COUNT(*) AS c FROM managed_domains WHERE is_active = 1').first();
+      const totalBytes = await env.DB.prepare(
+        'SELECT COALESCE((SELECT SUM(raw_size) FROM messages), 0) + COALESCE((SELECT SUM(size) FROM attachments), 0) AS total'
+      ).first();
+
+      return json({
+        ok: true,
+        scope: superFlag ? 'all' : user.department_code,
+        stats: {
+          users: Number(userCount?.c || 0),
+          messages: Number(msgCount?.c || 0),
+          domains: Number(domCount?.c || 0),
+          storage_bytes: Number(totalBytes?.total || 0),
+        },
+        departments: departments || [],
+        positions: (positions || []).map(p => ({ ...p, permissions: JSON.parse(p.permissions_json || '[]') })),
+      });
+    }
+
+    // ---- Quản lý Ban (chỉ Super Admin thêm/sửa) ----
+    if (path === '/api/admin/departments' && method === 'POST') {
+      if (!superFlag) return forbidden('Chỉ Quản trị cao nhất mới được thêm hoặc sửa Ban.');
+      const body = await bodyJson(request).catch(() => ({}));
+      const code = String(body.code || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '_');
+      const name = String(body.name || '').trim();
+      if (!code || !name) return badRequest('Vui lòng nhập mã ban và tên ban.');
+      await env.DB.prepare(
+        `INSERT INTO departments (code, name, description, sort_order)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(code) DO UPDATE SET name = excluded.name, description = excluded.description, updated_at = CURRENT_TIMESTAMP`
+      ).bind(code, name, String(body.description || '').trim(), Number(body.sort_order || 10)).run();
+      await audit(env, user, 'admin.department.saved', 'department', code, { name }, ip);
+      return json({ ok: true });
+    }
+
+    // ---- Quản lý Chức vụ (Super Admin tùy chỉnh quyền) ----
+    if (path === '/api/admin/positions' && method === 'POST') {
+      if (!superFlag) return forbidden('Chỉ Quản trị cao nhất mới được sửa chức vụ.');
+      const body = await bodyJson(request).catch(() => ({}));
+      const code = String(body.code || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '_');
+      const name = String(body.name || '').trim();
+      if (!code || !name) return badRequest('Vui lòng nhập mã chức vụ và tên chức vụ.');
+      const perms = Array.isArray(body.permissions) ? body.permissions.filter(Boolean) : ['mail.use', 'contacts.use'];
+      await env.DB.prepare(
+        `INSERT INTO department_positions (code, name, level_rank, permissions_json, description)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(code) DO UPDATE SET name = excluded.name, level_rank = excluded.level_rank, permissions_json = excluded.permissions_json, description = excluded.description`
+      ).bind(code, name, Number(body.level_rank || 1), JSON.stringify(perms), String(body.description || '').trim()).run();
+      await audit(env, user, 'admin.position.saved', 'position', code, { name, perms }, ip);
+      return json({ ok: true });
+    }
+
+    // ---- Danh sách tài khoản (lọc theo phạm vi Ban nếu không phải Super Admin) ----
+    if (path === '/api/admin/users' && method === 'GET') {
+      const deptFilter = url.searchParams.get('department') || '';
+      let query = `
+        SELECT u.id, u.email, u.display_name, u.role, u.department_code, u.position_code, u.status,
+               u.quota_bytes, u.mfa_enabled, u.is_env_admin, u.last_login_at, u.created_at,
+               d.name AS department_name, p.name AS position_name
+        FROM users u
+        LEFT JOIN departments d ON d.code = u.department_code
+        LEFT JOIN department_positions p ON p.code = u.position_code`;
+      const params = [];
+      if (!superFlag) {
+        query += ' WHERE u.department_code = ?';
+        params.push(user.department_code);
+      } else if (deptFilter) {
+        query += ' WHERE u.department_code = ?';
+        params.push(deptFilter);
+      }
+      query += ' ORDER BY u.id ASC';
+      const { results } = await env.DB.prepare(query).bind(...params).all();
+      return json({ ok: true, users: results || [] });
+    }
+
+    // ---- Tạo tài khoản & cấp hộp thư @nhahanngu.io.vn ----
+    if (path === '/api/admin/users' && method === 'POST') {
+      if (!superFlag && !hasPermission(user, 'admin.department.users')) {
+        return forbidden('Chức vụ hiện tại không có quyền tạo tài khoản.');
+      }
+      const body = await bodyJson(request).catch(() => ({}));
+      const email = normalizeEmail(body.email);
+      const displayName = String(body.display_name || '').trim();
+      const password = String(body.password || '');
+      if (!isValidEmail(email) || !displayName || password.length < 8) {
+        return badRequest('Vui lòng nhập email hợp lệ, họ tên và mật khẩu tối thiểu 8 ký tự.');
+      }
+      const departmentCode = superFlag ? String(body.department_code || 'ban_chuyen_mon') : user.department_code;
+      const positionCode = String(body.position_code || 'thanh_vien');
+      const role = superFlag && ['member', 'admin'].includes(body.role) ? body.role : 'member';
+      const quotaMb = Math.min(5120, Math.max(50, Number(body.quota_mb || 512)));
+
+      const exists = await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(email).first();
+      if (exists) return badRequest('Địa chỉ email này đã tồn tại.');
+
+      const { salt, hash, iterations } = await hashPassword(password);
+      const res = await env.DB.prepare(
+        `INSERT INTO users (email, display_name, password_salt, password_hash, password_iterations, role, department_code, position_code, status, quota_bytes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`
+      ).bind(email, displayName, salt, hash, iterations, role, departmentCode, positionCode, quotaMb * 1024 * 1024).run();
+      const newId = res.meta.last_row_id;
+
+      await env.DB.prepare(
+        'INSERT INTO mailboxes (user_id, address, display_name, is_primary, is_active) VALUES (?, ?, ?, 1, 1)'
+      ).bind(newId, email, displayName).run();
+      await env.DB.prepare('INSERT OR IGNORE INTO user_preferences (user_id) VALUES (?)').bind(newId).run();
+
+      await audit(env, user, 'admin.user.created', 'user', newId, { email, departmentCode, positionCode, role }, ip);
+      return json({ ok: true, id: newId });
+    }
+
+    // ---- Cập nhật tài khoản (đổi Ban, Chức vụ, trạng thái, đặt lại mật khẩu) ----
+    const adminUserMatch = path.match(/^\/api\/admin\/users\/(\d+)$/);
+    if (adminUserMatch && method === 'PATCH') {
+      if (!superFlag && !hasPermission(user, 'admin.department.users')) return forbidden();
+      const targetId = Number(adminUserMatch[1]);
+      const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first();
+      if (!target) return notFound('Không tìm thấy tài khoản.');
+      if (target.is_env_admin && !superFlag) return forbidden('Không thể chỉnh sửa tài khoản Quản trị cao nhất.');
+      if (!superFlag && target.department_code !== user.department_code) return forbidden('Bạn chỉ được quản lý thành viên trong Ban của mình.');
+
+      const body = await bodyJson(request).catch(() => ({}));
+      const sets = [];
+      const vals = [];
+
+      if (body.display_name) { sets.push('display_name = ?'); vals.push(String(body.display_name).trim()); }
+      if (body.position_code) { sets.push('position_code = ?'); vals.push(String(body.position_code)); }
+      if (superFlag && body.department_code) { sets.push('department_code = ?'); vals.push(String(body.department_code)); }
+      if (superFlag && ['member', 'admin'].includes(body.role) && !target.is_env_admin) {
+        sets.push('role = ?');
+        vals.push(body.role);
+      }
+      if (['active', 'suspended'].includes(body.status) && !target.is_env_admin) {
+        sets.push('status = ?');
+        vals.push(body.status);
+      }
+      if (body.quota_mb) {
+        sets.push('quota_bytes = ?');
+        vals.push(Math.min(5120, Math.max(50, Number(body.quota_mb))) * 1024 * 1024);
+      }
+      if (body.reset_password && !target.is_env_admin) {
+        if (String(body.reset_password).length < 8) return badRequest('Mật khẩu đặt lại cần tối thiểu 8 ký tự.');
+        const { salt, hash, iterations } = await hashPassword(body.reset_password);
+        sets.push('password_salt = ?, password_hash = ?, password_iterations = ?');
+        vals.push(salt, hash, iterations);
+      }
+      if (sets.length) {
+        sets.push('updated_at = CURRENT_TIMESTAMP');
+        await env.DB.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, targetId).run();
+      }
+      await audit(env, user, 'admin.user.updated', 'user', targetId, { department: body.department_code, position: body.position_code, status: body.status }, ip);
+      return json({ ok: true });
+    }
+
+    // ---- Xóa tài khoản an toàn (dọn dữ liệu R2 liên quan) ----
+    if (adminUserMatch && method === 'DELETE') {
+      if (!superFlag) return forbidden('Chỉ Quản trị cao nhất mới có quyền xóa tài khoản.');
+      const targetId = Number(adminUserMatch[1]);
+      if (targetId === user.id) return badRequest('Không thể tự xóa tài khoản đang đăng nhập.');
+      const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first();
+      if (!target) return notFound();
+      if (target.is_env_admin) return forbidden('Không thể xóa tài khoản Quản trị cao nhất.');
+
+      const { results: mbs } = await env.DB.prepare('SELECT id FROM mailboxes WHERE user_id = ?').bind(targetId).all();
+      const mbIds = (mbs || []).map(m => m.id);
+      const keysToDelete = [];
+      if (mbIds.length) {
+        const ph = mbIds.map(() => '?').join(',');
+        const { results: msgKeys } = await env.DB.prepare(`SELECT id, storage_key FROM messages WHERE mailbox_id IN (${ph})`).bind(...mbIds).all();
+        const { results: attKeys } = await env.DB.prepare(
+          `SELECT a.storage_key FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.mailbox_id IN (${ph})`
+        ).bind(...mbIds).all();
+        for (const k of msgKeys || []) keysToDelete.push(k.storage_key);
+        for (const k of attKeys || []) keysToDelete.push(k.storage_key);
+        await env.DB.prepare(`DELETE FROM messages WHERE mailbox_id IN (${ph})`).bind(...mbIds).run();
+      }
+      await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(targetId).run();
+      await deleteObjects(env, keysToDelete);
+      await audit(env, user, 'admin.user.deleted', 'user', targetId, { email: target.email, cleaned_objects: keysToDelete.length }, ip);
+      return json({ ok: true });
+    }
+
+    // ---- Quản lý tên miền & kiểm tra DNS ----
+    if (path === '/api/admin/domains' && method === 'GET') {
+      const { results } = await env.DB.prepare('SELECT * FROM managed_domains ORDER BY is_primary DESC, domain ASC').all();
+      return json({ ok: true, domains: results || [] });
+    }
+    if (path === '/api/admin/domains' && method === 'POST') {
+      if (!superFlag) return forbidden('Chỉ Quản trị cao nhất mới được thêm tên miền.');
+      const body = await bodyJson(request).catch(() => ({}));
+      const domain = String(body.domain || '').trim().toLowerCase();
+      if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) return badRequest('Tên miền không hợp lệ.');
+      await env.DB.prepare('INSERT OR IGNORE INTO managed_domains (domain, is_primary, is_active, status) VALUES (?, 0, 1, "active")').bind(domain).run();
+      await audit(env, user, 'admin.domain.added', 'domain', domain, null, ip);
+      return json({ ok: true });
+    }
+    const domCheckMatch = path.match(/^\/api\/admin\/domains\/(\d+)\/check$/);
+    if (domCheckMatch && method === 'POST') {
+      if (!superFlag) return forbidden();
+      const dom = await env.DB.prepare('SELECT * FROM managed_domains WHERE id = ?').bind(Number(domCheckMatch[1])).first();
+      if (!dom) return notFound();
+      const report = await inspectDomainDns(dom.domain);
+      await env.DB.prepare(
+        'UPDATE managed_domains SET mx_status = ?, spf_status = ?, dkim_status = ?, dmarc_status = ?, last_checked_at = ? WHERE id = ?'
+      ).bind(report.mx_status, report.spf_status, report.dkim_status, report.dmarc_status, report.checked_at, dom.id).run();
+      return json({ ok: true, report });
+    }
+
+    // ---- Nhật ký hệ thống & Xuất CSV/JSON ----
+    if (path === '/api/admin/audit' && method === 'GET') {
+      if (!superFlag && !hasPermission(user, 'admin.audit.view')) return forbidden();
+      const limit = Math.min(500, Math.max(20, Number(url.searchParams.get('limit') || 100)));
+      let rows;
+      if (superFlag) {
+        const res = await env.DB.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?').bind(limit).all();
+        rows = res.results || [];
+      } else {
+        const res = await env.DB.prepare(
+          `SELECT a.* FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
+           WHERE u.department_code = ? OR a.user_id = ?
+           ORDER BY a.id DESC LIMIT ?`
+        ).bind(user.department_code, user.id, limit).all();
+        rows = res.results || [];
+      }
+      return json({ ok: true, logs: rows });
+    }
+
+    if (path === '/api/admin/audit/export' && method === 'GET') {
+      if (!superFlag && !hasPermission(user, 'admin.audit.view')) return forbidden();
+      const format = (url.searchParams.get('format') || 'csv').toLowerCase();
+      const res = superFlag
+        ? await env.DB.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 1000').all()
+        : await env.DB.prepare(
+            `SELECT a.* FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
+             WHERE u.department_code = ? OR a.user_id = ?
+             ORDER BY a.id DESC LIMIT 1000`
+          ).bind(user.department_code, user.id).all();
+      const logs = res.results || [];
+      await audit(env, user, 'admin.audit.exported', 'audit', format, { count: logs.length }, ip);
+
+      if (format === 'json') {
+        return applySecurityHeaders(
+          new Response(JSON.stringify({ exported_at: new Date().toISOString(), brand: brand.name, logs }, null, 2), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Content-Disposition': 'attachment; filename="nhat-ky-nha-han-ngu.json"',
+            },
+          })
+        );
+      }
+      const header = ['ID', 'Thời gian', 'Tài khoản', 'Hành động', 'Đối tượng', 'Mã đối tượng', 'IP', 'Chi tiết'].map(csvCell).join(',');
+      const lines = logs.map(l =>
+        [l.id, l.created_at, l.actor_email || '', l.action, l.target_type || '', l.target_id || '', l.ip || '', l.metadata_json || '']
+          .map(csvCell)
+          .join(',')
+      );
+      return applySecurityHeaders(
+        new Response(`\uFEFF${header}\n${lines.join('\n')}`, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="nhat-ky-nha-han-ngu.csv"',
+          },
+        })
+      );
+    }
+  }
+
+  return notFound('Không tìm thấy API yêu cầu.');
+}
+
+// ============================================================================
+// WORKER EXPORT
+// ============================================================================
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    // Chuyển hướng 302 trực tiếp /verified và /verified/* về cổng xác minh chính Sky First
+    if (path === '/verified' || path.startsWith('/verified/')) {
+      return redirectToVerifiedHub(request, env);
+    }
+
+    if (path.startsWith('/api/')) {
+      try {
+        return await handleApi(request, env, ctx);
+      } catch (err) {
+        console.error('API_ERROR', path, err?.message || err);
+        return json({ ok: false, error: 'Hệ thống gặp sự cố tạm thời. Vui lòng thử lại.' }, 500);
+      }
+    }
+
+    // Phục vụ tài nguyên tĩnh hoặc SPA index.html
+    if (env.ASSETS) {
+      const assetRes = await env.ASSETS.fetch(request);
+      if (assetRes.status !== 404) return applySecurityHeaders(assetRes);
+      const spaRes = await env.ASSETS.fetch(new Request(new URL('/index.html', request.url), request));
+      return applySecurityHeaders(spaRes);
+    }
+
+    return applySecurityHeaders(
+      new Response(
+        `<!doctype html><html lang="vi"><meta charset="utf-8"><title>${escapeHtml(BRAND.fullTitle)}</title><body><h1>${escapeHtml(BRAND.fullTitle)}</h1><p>${escapeHtml(BRAND.affiliation)}</p></body></html>`,
+        { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+      )
+    );
+  },
+
+  async email(message, env, ctx) {
+    return handleInboundEmail(message, env, ctx);
+  },
+
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(processSendQueue(env));
+  },
+};

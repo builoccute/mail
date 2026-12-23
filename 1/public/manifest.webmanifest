@@ -1,0 +1,21 @@
+{
+  "name": "Thư điện tử Nhà Hán Ngữ",
+  "short_name": "Nhà Hán Ngữ",
+  "description": "Hệ thống thư điện tử chính thức của Nhà Hán Ngữ — Đơn vị thuộc Hệ sinh thái Sky First",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF7F2",
+  "theme_color": "#8B1E1E",
+  "icons": [
+    {
+      "src": "/app-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/app-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
