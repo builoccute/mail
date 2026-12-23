@@ -392,6 +392,131 @@ async function handleApi(request, env, ctx) {
     });
   }
 
+
+  // ---- API liên thông xác minh công khai cho cổng chính Sky First (2 tài khoản Cloudflare khác nhau) ----
+  if (path === '/api/verified-feed' && method === 'GET') {
+    const configuredKey = String(env.VERIFIED_SYNC_SECRET || '').trim();
+    const providedKey = String(request.headers.get('X-Verified-Key') || '').trim();
+    if (!configuredKey || !timingSafeEqualStr(configuredKey, providedKey)) {
+      return unauthorized('Khóa liên thông xác minh không hợp lệ.');
+    }
+    const q = String(url.searchParams.get('q') || url.searchParams.get('query') || '').trim();
+    if (!q || q.length > 254) return badRequest('Thiếu từ khóa tra cứu.');
+    const lowerQ = q.toLowerCase();
+
+    // Tra cứu theo email hoặc alias trong D1 Nhà Hán Ngữ
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lowerQ)) {
+      let row = await env.DB.prepare(
+        `SELECT u.id, u.email, u.display_name, u.status, u.verified_status, u.public_dossier_code, u.created_at,
+                d.name AS department_name, p.name AS position_name
+         FROM users u
+         LEFT JOIN departments d ON d.code = u.department_code
+         LEFT JOIN department_positions p ON p.code = u.position_code
+         WHERE lower(u.email) = lower(?) LIMIT 1`
+      ).bind(lowerQ).first();
+      if (!row) {
+        row = await env.DB.prepare(
+          `SELECT u.id, al.address AS email, u.display_name, u.status, u.verified_status, u.public_dossier_code, u.created_at,
+                  d.name AS department_name, p.name AS position_name
+           FROM aliases al
+           JOIN mailboxes mb ON mb.id = al.mailbox_id
+           JOIN users u ON u.id = mb.user_id
+           LEFT JOIN departments d ON d.code = u.department_code
+           LEFT JOIN department_positions p ON p.code = u.position_code
+           WHERE lower(al.address) = lower(?) AND al.is_active = 1 LIMIT 1`
+        ).bind(lowerQ).first();
+      }
+      if (!row) return json({ ok: true, found: false, query: q });
+      const dossierCode = row.public_dossier_code || `NHN-${String(row.id).padStart(4, '0')}`;
+      return json({
+        ok: true,
+        found: true,
+        record: {
+          profile_type: 'account',
+          dossier_code: dossierCode,
+          email: row.email,
+          display_name: row.display_name,
+          department_name: row.department_name || 'Nhà Hán Ngữ',
+          position_name: row.position_name || 'Thành viên',
+          status: row.status,
+          verified_status: row.status === 'active' ? 'verified' : 'suspended',
+          organization: `${brand.name} (${brand.affiliation})`,
+          domain: `@${brand.primaryDomain}`,
+          created_at: row.created_at,
+        },
+      });
+    }
+
+    // Tra cứu theo mã hồ sơ NHN-xxxx
+    if (/^nhn-/i.test(q)) {
+      let row = await env.DB.prepare(
+        `SELECT u.id, u.email, u.display_name, u.status, u.verified_status, u.public_dossier_code, u.created_at,
+                d.name AS department_name, p.name AS position_name
+         FROM users u
+         LEFT JOIN departments d ON d.code = u.department_code
+         LEFT JOIN department_positions p ON p.code = u.position_code
+         WHERE upper(u.public_dossier_code) = upper(?) LIMIT 1`
+      ).bind(q).first();
+      if (!row) {
+        const m = q.match(/^nhn-0*(\d+)$/i);
+        if (m) {
+          row = await env.DB.prepare(
+            `SELECT u.id, u.email, u.display_name, u.status, u.verified_status, u.public_dossier_code, u.created_at,
+                    d.name AS department_name, p.name AS position_name
+             FROM users u
+             LEFT JOIN departments d ON d.code = u.department_code
+             LEFT JOIN department_positions p ON p.code = u.position_code
+             WHERE u.id = ? LIMIT 1`
+          ).bind(Number(m[1])).first();
+        }
+      }
+      if (!row) return json({ ok: true, found: false, query: q });
+      const dossierCode = row.public_dossier_code || `NHN-${String(row.id).padStart(4, '0')}`;
+      return json({
+        ok: true,
+        found: true,
+        record: {
+          profile_type: 'account',
+          dossier_code: dossierCode,
+          email: row.email,
+          display_name: row.display_name,
+          department_name: row.department_name || 'Nhà Hán Ngữ',
+          position_name: row.position_name || 'Thành viên',
+          status: row.status,
+          verified_status: row.status === 'active' ? 'verified' : 'suspended',
+          organization: `${brand.name} (${brand.affiliation})`,
+          domain: `@${brand.primaryDomain}`,
+          created_at: row.created_at,
+        },
+      });
+    }
+
+    // Tra cứu theo tên miền nhahanngu.io.vn
+    const cleanDom = lowerQ.replace(/^@/, '');
+    const domRow = await env.DB.prepare('SELECT * FROM managed_domains WHERE lower(domain) = lower(?) AND is_active = 1 LIMIT 1').bind(cleanDom).first();
+    if (domRow) {
+      return json({
+        ok: true,
+        found: true,
+        record: {
+          profile_type: 'domain',
+          dossier_code: `NHN-DOM-${domRow.id}`,
+          email: brand.systemFromEmail,
+          display_name: `${brand.name} (@${domRow.domain})`,
+          department_name: 'Ban Điều hành Nhà Hán Ngữ',
+          position_name: 'Tên miền chính thức',
+          status: 'active',
+          verified_status: 'verified',
+          organization: `${brand.name} (${brand.affiliation})`,
+          domain: `@${domRow.domain}`,
+          created_at: domRow.created_at,
+        },
+      });
+    }
+
+    return json({ ok: true, found: false, query: q });
+  }
+
   // ---- Đăng nhập (hỗ trợ TK_ADMIN/MK_ADMIN + tài khoản D1 + MFA TOTP) ----
   if (path === '/api/auth/login' && method === 'POST') {
     const body = await bodyJson(request).catch(() => null);
@@ -1584,6 +1709,12 @@ export default {
 
     // Phục vụ tài nguyên tĩnh hoặc SPA index.html
     if (env.ASSETS) {
+      if (path === '/sw.js') {
+        const swRes = await env.ASSETS.fetch(request);
+        const headers = new Headers(swRes.headers);
+        headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+        return applySecurityHeaders(new Response(swRes.body, { status: swRes.status, headers }));
+      }
       const assetRes = await env.ASSETS.fetch(request);
       if (assetRes.status !== 404) return applySecurityHeaders(assetRes);
       const spaRes = await env.ASSETS.fetch(new Request(new URL('/index.html', request.url), request));

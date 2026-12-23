@@ -120,7 +120,12 @@ function applyTheme(theme) {
 async function boot() {
   applyTheme(state.theme);
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    navigator.serviceWorker.getRegistrations().then(regs => {
+      for (const r of regs) r.unregister().catch(() => {});
+    }).catch(() => {});
+    if ('caches' in window) {
+      caches.keys().then(keys => keys.forEach(k => caches.delete(k))).catch(() => {});
+    }
   }
   try {
     const data = await api('/api/init');

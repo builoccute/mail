@@ -30,6 +30,7 @@
    npx wrangler secret put RESEND_API_KEY
    npx wrangler secret put SESSION_PEPPER
    npx wrangler secret put ATTACHMENT_SIGNING_SECRET
+npx wrangler secret put VERIFIED_SYNC_SECRET
    ```
 3. **Áp dụng migration D1 mới (`mail`):**
    ```bash
@@ -49,3 +50,9 @@
 ```bash
 npm test
 ```
+
+## Liên thông `/verified` giữa 2 tài khoản Cloudflare (Nhà Hán Ngữ ↔ Sky First)
+
+- Đặt cùng 1 chuỗi khóa bí mật `VERIFIED_SYNC_SECRET` trên cả 2 Worker (`nha-han-ngu-mail` và `sky-first-mail-inbound`).
+- Thay tệp `src/routes/verified-2026-api.js` bên repo Sky First bằng tệp cập nhật đi kèm rồi `npx wrangler deploy`.
+- Khi tra cứu email `@nhahanngu.io.vn`, mã `NHN-...` hoặc tên miền `nhahanngu.io.vn` trên `https://mail.skyfirst.io.vn/verified`, Sky First sẽ tự động gọi sang `https://mail.nhahanngu.io.vn/api/verified-feed` để hiển thị hồ sơ, mã QR và xuất PDF.
