@@ -24,6 +24,8 @@ const ICONS = {
   download: '<svg class="ico" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
   close: '<svg class="ico" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
   bell: '<svg class="ico" viewBox="0 0 24 24"><path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 01-3.46 0"/></svg>',
+  clock: '<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>',
+  pin: '<svg class="ico" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V16a1 1 0 001 1h12a1 1 0 001-1v-.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V7a1 1 0 011-1 2 2 0 000-4H8a2 2 0 000 4 1 1 0 011 1z"/></svg>',
 };
 
 const state = {
@@ -66,6 +68,13 @@ const state = {
   notifications: [],
   notifOpen: false,
   latestInboxId: 0,
+  selectedIds: [],
+  filters: { unread: false, has_attachment: false, pinned: false, from: '', date_from: '', date_to: '', showAdv: false },
+  suggestPeople: [],
+  suggestDepts: [],
+  previewAtt: null,
+  snoozeMenuOpen: false,
+  installPrompt: null,
 };
 let composeAutoSaveTimer = null;
 let undoSendTimer = null;
@@ -103,14 +112,53 @@ function playNotifChime() {
   } catch {}
 }
 
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+async function subscribeWebPushIfAvailable() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+  try {
+    const cfg = await api('/api/push/config').catch(() => null);
+    if (!cfg?.enabled || !cfg.publicKey) return;
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(cfg.publicKey),
+      });
+    }
+    if (sub) {
+      await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify(sub.toJSON()) }).catch(() => {});
+    }
+  } catch {}
+}
+
 function triggerBrowserNotification(title, body, messageId = null) {
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  const opts = {
+    body: body || 'Bạn có thư mới trong hộp thư Nhà Hán Ngữ.',
+    icon: '/app-icon-192.png',
+    badge: '/app-icon-192.png',
+    tag: messageId ? `nhn-mail-${messageId}` : 'nhn-mail-new',
+    data: { url: '/mail' },
+  };
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.ready
+      .then(reg => reg.showNotification(title, opts))
+      .catch(() => {
+        try { new Notification(title, opts); } catch {}
+      });
+    return;
+  }
   try {
-    const n = new Notification(title, {
-      body: body || 'Bạn có thư mới trong hộp thư Nhà Hán Ngữ.',
-      icon: '/app-icon-192.png',
-      tag: messageId ? `nhn-mail-${messageId}` : 'nhn-mail-new',
-    });
+    const n = new Notification(title, opts);
     n.onclick = () => {
       window.focus();
       if (messageId) openMessage(messageId).catch(() => {});
@@ -414,13 +462,13 @@ function applyTheme(theme) {
 async function boot() {
   applyTheme(state.theme);
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.getRegistrations().then(regs => {
-      for (const r of regs) r.unregister().catch(() => {});
-    }).catch(() => {});
-    if ('caches' in window) {
-      caches.keys().then(keys => keys.forEach(k => caches.delete(k))).catch(() => {});
-    }
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
+  window.addEventListener('beforeinstallprompt', e => {
+    e.preventDefault();
+    state.installPrompt = e;
+    render();
+  });
   try {
     const data = await api('/api/init');
     state.user = data.user;
@@ -475,6 +523,8 @@ async function loadFolder(folder, labelId = null) {
   state.labelId = labelId;
   state.selectedId = null;
   state.selectedMessage = null;
+  state.selectedIds = [];
+  state.snoozeMenuOpen = false;
   state.drawerOpen = false;
   if (folder === 'drafts') {
     const d = await api('/api/drafts');
@@ -485,6 +535,12 @@ async function loadFolder(folder, labelId = null) {
     if (labelId) params.set('labelId', String(labelId));
     else params.set('folder', folder);
     if (state.search) params.set('q', state.search);
+    if (state.filters.unread) params.set('unread', '1');
+    if (state.filters.has_attachment) params.set('has_attachment', '1');
+    if (state.filters.pinned) params.set('pinned', '1');
+    if (state.filters.from) params.set('from', state.filters.from);
+    if (state.filters.date_from) params.set('date_from', state.filters.date_from);
+    if (state.filters.date_to) params.set('date_to', state.filters.date_to);
     const res = await api(`/api/messages?${params.toString()}`);
     state.messages = res.messages || [];
   }
@@ -550,6 +606,15 @@ async function openCompose(preset = {}) {
     const s = await api('/api/signatures').catch(() => ({ signatures: [] }));
     state.signatures = s.signatures || [];
   }
+  if (!state.suggestPeople.length) {
+    api('/api/recipients/suggest')
+      .then(r => {
+        state.suggestPeople = r.people || [];
+        state.suggestDepts = r.departments || [];
+        if (state.compose) render();
+      })
+      .catch(() => {});
+  }
   const defSig = state.signatures.find(s => s.is_default);
   let html = preset.html || '';
   if (!html && defSig?.content_html) {
@@ -568,6 +633,8 @@ async function openCompose(preset = {}) {
     includeContactFooter: state.user?.include_contact_footer !== false,
     showCcBcc: Boolean(preset.cc || preset.bcc),
     autoSaveStatus: '',
+    scheduleEnabled: false,
+    scheduledAt: '',
   };
   render();
 }
@@ -652,6 +719,8 @@ function renderSidebar() {
       ${navBtn('folder:starred', 'Có gắn sao', ICONS.star, 'starred', state.view === 'mail' && !state.labelId && state.folder === 'starred')}
       ${navBtn('folder:sent', 'Đã gửi', ICONS.send, 'sent', state.view === 'mail' && !state.labelId && state.folder === 'sent')}
       ${navBtn('folder:drafts', 'Thư nháp', ICONS.draft, 'drafts', state.view === 'mail' && !state.labelId && state.folder === 'drafts')}
+      ${navBtn('folder:scheduled', 'Hẹn giờ gửi', ICONS.clock, 'scheduled', state.view === 'mail' && !state.labelId && state.folder === 'scheduled')}
+      ${navBtn('folder:snoozed', 'Tạm ẩn / Nhắc lại', ICONS.bell, 'snoozed', state.view === 'mail' && !state.labelId && state.folder === 'snoozed')}
       ${navBtn('folder:archive', 'Lưu trữ', ICONS.archive, 'archive', state.view === 'mail' && !state.labelId && state.folder === 'archive')}
       ${navBtn('folder:spam', 'Thư rác', ICONS.spam, 'spam', state.view === 'mail' && !state.labelId && state.folder === 'spam')}
       ${navBtn('folder:trash', 'Thùng rác', ICONS.trash, 'trash', state.view === 'mail' && !state.labelId && state.folder === 'trash')}
@@ -681,6 +750,7 @@ function renderSidebar() {
         .join('')}
 
       <div class="sidebar-foot">
+        ${state.installPrompt ? `<button type="button" class="btn btn-sm btn-primary btn-block" id="btn-install-pwa" style="margin-bottom:8px;">+ Cài ứng dụng lên máy</button>` : ''}
         <div>Đã dùng <strong>${fmtBytes(state.storage.used_bytes)}</strong> / ${fmtBytes(state.storage.quota_bytes)}</div>
         <div class="quota-bar"><i style="width:${pct}%"></i></div>
         <div>${esc(state.user.department_name)} · ${esc(state.user.position_name)}</div>
@@ -694,6 +764,8 @@ function renderMailView() {
     starred: 'Thư gắn sao',
     sent: 'Thư đã gửi',
     drafts: 'Thư nháp',
+    scheduled: 'Thư hẹn giờ gửi',
+    snoozed: 'Thư tạm ẩn (Nhắc lại)',
     archive: 'Lưu trữ',
     spam: 'Thư rác',
     trash: 'Thùng rác',
@@ -719,15 +791,19 @@ function renderMailView() {
       ? state.messages
           .map(
             m => `
-        <div class="mail-row ${m.is_read ? '' : 'unread'} ${state.selectedId === m.id ? 'active' : ''}" data-msg-id="${m.id}">
+        <div class="mail-row ${m.is_read ? '' : 'unread'} ${m.is_pinned ? 'pinned' : ''} ${state.selectedId === m.id ? 'active' : ''}" data-msg-id="${m.id}">
+          <input type="checkbox" class="mail-chk" data-chk-id="${m.id}" ${state.selectedIds.includes(m.id) ? 'checked' : ''} aria-label="Chọn thư">
           <div class="mail-sender">${esc(m.direction === 'outbound' ? `Tới: ${(JSON.parse(m.recipients_json || '[]') || []).join(', ')}` : m.sender)}</div>
-          <div class="mail-date">${fmtDate(m.received_at || m.sent_at || m.created_at)}</div>
+          <div class="mail-date">${fmtDate(m.scheduled_at || m.snoozed_until || m.received_at || m.sent_at || m.created_at)}</div>
           <div class="mail-subj">
+            ${m.is_pinned ? '<span class="badge badge-crimson">📌 Ghim</span> ' : ''}
             ${m.is_starred ? '<span class="badge badge-warn">Sao</span> ' : ''}
+            ${m.folder === 'scheduled' && m.scheduled_at ? `<span class="badge badge-ok">Hẹn gửi: ${fmtDate(m.scheduled_at)}</span> ` : ''}
+            ${m.snoozed_until ? `<span class="badge badge-warn">Nhắc lúc: ${fmtDate(m.snoozed_until)}</span> ` : ''}
             ${m.recalled_at ? '<span class="badge badge-err">Đã thu hồi</span> ' : ''}
             ${esc(m.subject || '(Không có tiêu đề)')}
           </div>
-          <div class="mail-prev">${m.attachment_count ? '[Tệp đính kèm] ' : ''}${esc(m.preview || '')}</div>
+          <div class="mail-prev">${m.attachment_count ? '📎 ' : ''}${esc(m.preview || '')}</div>
         </div>`
           )
           .join('')
@@ -741,8 +817,11 @@ function renderMailView() {
           <button class="btn btn-sm btn-outline" id="btn-back-list">← Danh sách</button>
           <button class="btn btn-sm btn-primary" id="btn-reply">Trả lời</button>
           <button class="btn btn-sm btn-outline" id="btn-forward">Chuyển tiếp</button>
+          <button class="btn btn-sm btn-outline" id="btn-pin">${msg.is_pinned ? 'Bỏ ghim' : '📌 Ghim đầu'}</button>
           <button class="btn btn-sm btn-outline" id="btn-star">${msg.is_starred ? 'Bỏ sao' : 'Gắn sao'}</button>
-          <button class="btn btn-sm btn-outline" id="btn-unread">Đánh dấu chưa đọc</button>
+          <button class="btn btn-sm btn-outline" id="btn-snooze">${msg.snoozed_until ? 'Hủy tạm ẩn' : '⏰ Hẹn nhắc lại'}</button>
+          ${msg.folder === 'scheduled' ? '<button class="btn btn-sm btn-danger" id="btn-cancel-schedule">Hủy hẹn gửi (về Nháp)</button>' : ''}
+          <button class="btn btn-sm btn-outline" id="btn-unread">Chưa đọc</button>
           <button class="btn btn-sm btn-outline" id="btn-archive">Lưu trữ</button>
           ${msg.folder !== 'spam' ? '<button class="btn btn-sm btn-outline" id="btn-spam">Báo thư rác</button>' : ''}
           ${msg.direction === 'outbound' && !msg.recalled_at ? `<button class="btn btn-sm btn-outline" id="btn-recall">${ICONS.undo} Thu hồi thư</button>` : ''}
@@ -785,9 +864,11 @@ function renderMailView() {
             ? `<div class="att-list">
                 ${msg.attachments.length >= 1 && msg.zip_attachments_url ? `<a class="btn btn-sm btn-primary" href="${esc(msg.zip_attachments_url)}" target="_blank" rel="noopener">${ICONS.download} Tải tất cả (.zip)</a>` : ''}
                 ${msg.attachments
-                  .map(
-                    a => `<a class="att-chip" href="${esc(a.download_url)}" target="_blank" rel="noopener">${ICONS.paperclip} ${esc(a.filename)} (${fmtBytes(a.size)})</a>`
-                  )
+                  .map(a => {
+                    const isPrev = /^(image\/(jpeg|jpg|png|gif|webp)|application\/pdf)$/i.test(a.content_type || '');
+                    const prevUrl = `${a.download_url}${a.download_url.includes('?') ? '&' : '?'}inline=1`;
+                    return `<span class="att-chip">${ICONS.paperclip} <a href="${esc(a.download_url)}" target="_blank" rel="noopener">${esc(a.filename)} (${fmtBytes(a.size)})</a>${isPrev ? ` <button type="button" class="btn btn-sm btn-outline" style="padding:2px 7px;font-size:11.5px;" data-prev-url="${esc(prevUrl)}" data-prev-name="${esc(a.filename)}" data-prev-type="${esc(a.content_type || '')}" data-dl-url="${esc(a.download_url)}">👁 Xem</button>` : ''}</span>`;
+                  })
                   .join('')}
               </div>`
             : ''
@@ -828,10 +909,57 @@ function renderMailView() {
             }
           </div>
           <div class="list-head-right">
+            ${
+              (state.folder === 'trash' || state.folder === 'spam') && state.messages.length > 0
+                ? `<button class="btn btn-sm btn-danger" id="btn-empty-folder">Dọn sạch</button>`
+                : ''
+            }
             <span class="live-dot" title="Tự động kiểm tra thư mới mỗi 5 giây"><span>Trực tuyến</span></span>
             <button class="btn btn-sm btn-outline" id="btn-refresh-list" title="Làm mới ngay">${ICONS.refresh}</button>
           </div>
         </div>
+        ${
+          state.folder !== 'drafts'
+            ? `<div class="filter-bar">
+                <button type="button" class="filter-chip ${state.filters.unread ? 'active' : ''}" data-filter-toggle="unread">Chưa đọc</button>
+                <button type="button" class="filter-chip ${state.filters.has_attachment ? 'active' : ''}" data-filter-toggle="has_attachment">📎 Có tệp</button>
+                <button type="button" class="filter-chip ${state.filters.pinned ? 'active' : ''}" data-filter-toggle="pinned">📌 Đã ghim</button>
+                <button type="button" class="filter-chip ${state.filters.showAdv || state.filters.from || state.filters.date_from || state.filters.date_to ? 'active' : ''}" id="btn-toggle-adv-filter">Lọc nâng cao ▾</button>
+                ${
+                  state.filters.unread || state.filters.has_attachment || state.filters.pinned || state.filters.from || state.filters.date_from || state.filters.date_to
+                    ? `<button type="button" class="filter-chip" id="btn-clear-filters">✕ Xóa lọc</button>`
+                    : ''
+                }
+              </div>
+              ${
+                state.filters.showAdv
+                  ? `<div class="adv-filter-box">
+                      <input class="input" id="flt-from" placeholder="Người gửi (email)..." value="${esc(state.filters.from)}">
+                      <input class="input" id="flt-date-from" type="date" title="Từ ngày" value="${esc(state.filters.date_from)}">
+                      <input class="input" id="flt-date-to" type="date" title="Đến ngày" value="${esc(state.filters.date_to)}">
+                      <div style="grid-column:1/-1;display:flex;justify-content:flex-end;gap:6px;">
+                        <button type="button" class="btn btn-sm btn-primary" id="btn-apply-adv-filter">Áp dụng bộ lọc</button>
+                      </div>
+                    </div>`
+                  : ''
+              }`
+            : ''
+        }
+        ${
+          state.selectedIds.length > 0 && state.folder !== 'drafts'
+            ? `<div class="bulk-bar">
+                <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:700;">
+                  <input type="checkbox" id="chk-select-all" ${state.selectedIds.length === state.messages.length && state.messages.length > 0 ? 'checked' : ''}>
+                  Đã chọn ${state.selectedIds.length}
+                </label>
+                <button type="button" class="btn btn-sm btn-outline" data-bulk-act="read">Đã đọc</button>
+                <button type="button" class="btn btn-sm btn-outline" data-bulk-act="unread">Chưa đọc</button>
+                <button type="button" class="btn btn-sm btn-outline" data-bulk-act="archive">Lưu trữ</button>
+                <button type="button" class="btn btn-sm btn-danger" data-bulk-act="${state.folder === 'trash' ? 'delete_permanent' : 'trash'}">${state.folder === 'trash' ? 'Xóa vĩnh viễn' : 'Xóa'}</button>
+                <button type="button" class="btn btn-sm btn-outline" id="btn-bulk-clear">Bỏ chọn</button>
+              </div>`
+            : ''
+        }
         ${listHtml}
       </section>
       <section class="mail-reader">${readerHtml}</section>
@@ -1404,12 +1532,23 @@ function renderComposeModal() {
               <label>Người nhận (To)</label>
               <button type="button" class="btn btn-sm btn-outline" id="btn-toggle-ccbcc" style="padding:2px 8px;font-size:11.5px;">${c.showCcBcc ? 'Ẩn Cc / Bcc' : '+ Thêm Cc / Bcc'}</button>
             </div>
-            <input class="input" name="to" value="${esc(c.to)}" required placeholder="nguoinhan@example.com (cách nhau bằng dấu phẩy)">
+            <div class="ac-wrap">
+              <input class="input" name="to" autocomplete="off" data-ac-field="to" value="${esc(c.to)}" required placeholder="Gõ tên thành viên, Ban hoặc địa chỉ email...">
+              <div class="ac-dropdown" id="ac-drop-to" style="display:none;"></div>
+            </div>
+            ${
+              state.suggestDepts.length
+                ? `<div class="ac-dept-bar">
+                    <span style="font-size:11.5px;color:var(--muted);align-self:center;">Gửi nhanh cả Ban:</span>
+                    ${state.suggestDepts.map(d => `<button type="button" class="ac-dept-pill" data-add-dept="${esc(d.code)}">+ ${esc(d.name)} (${d.emails.length})</button>`).join('')}
+                  </div>`
+                : ''
+            }
             <div id="compose-ext-badge">${hasExternal ? '<span class="ext-warn-pill">Lưu ý: Có người nhận ngoài đơn vị (@nhahanngu.io.vn)</span>' : ''}</div>
           </div>
           <div class="grid-2" id="compose-ccbcc-row" style="${c.showCcBcc ? '' : 'display:none;'}margin-bottom:8px;">
-            <div class="field"><label>Cc</label><input class="input" name="cc" value="${esc(c.cc)}" placeholder="Đồng gửi (tùy chọn)"></div>
-            <div class="field"><label>Bcc</label><input class="input" name="bcc" value="${esc(c.bcc)}" placeholder="Ẩn danh người nhận (tùy chọn)"></div>
+            <div class="field"><label>Cc</label><div class="ac-wrap"><input class="input" name="cc" autocomplete="off" data-ac-field="cc" value="${esc(c.cc)}" placeholder="Đồng gửi (tùy chọn)"><div class="ac-dropdown" id="ac-drop-cc" style="display:none;"></div></div></div>
+            <div class="field"><label>Bcc</label><div class="ac-wrap"><input class="input" name="bcc" autocomplete="off" data-ac-field="bcc" value="${esc(c.bcc)}" placeholder="Ẩn danh người nhận (tùy chọn)"><div class="ac-dropdown" id="ac-drop-bcc" style="display:none;"></div></div></div>
           </div>
           <div class="grid-2" style="margin-bottom:8px;">
             <div class="field"><label>Tiêu đề</label><input class="input" name="subject" value="${esc(c.subject)}" required placeholder="Nhập tiêu đề thư"></div>
@@ -1485,9 +1624,19 @@ function renderComposeModal() {
               <input type="checkbox" id="chk-contact-footer" ${c.includeContactFooter ? 'checked' : ''}> Đính kèm thông tin liên hệ của tôi ở cuối thư (bỏ chọn nếu không muốn hiện)
             </label>
           </div>
+          <div class="schedule-row">
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;">
+              <input type="checkbox" id="chk-schedule-send" ${c.scheduleEnabled ? 'checked' : ''}> ⏰ Hẹn giờ gửi tự động (giờ Việt Nam)
+            </label>
+            ${
+              c.scheduleEnabled
+                ? `<input class="input" type="datetime-local" id="input-schedule-at" value="${esc(c.scheduledAt || '')}" style="width:auto;padding:5px 10px;font-size:12.5px;" required>`
+                : ''
+            }
+          </div>
           <div class="modal-foot">
             <button class="btn btn-outline" type="button" id="btn-save-draft">Lưu nháp</button>
-            <button class="btn btn-primary" type="submit">${ICONS.send} Gửi thư</button>
+            <button class="btn btn-primary" type="submit">${c.scheduleEnabled ? `${ICONS.clock} Đặt lịch gửi` : `${ICONS.send} Gửi thư`}</button>
           </div>
         </form>
       </div>
@@ -1586,6 +1735,31 @@ function renderAdminEditModal() {
     </div>`;
 }
 
+function renderPreviewModal() {
+  const a = state.previewAtt;
+  if (!a) return '';
+  const isPdf = /application\/pdf/i.test(a.type || '');
+  return `
+    <div class="modal-backdrop" id="preview-backdrop">
+      <div class="modal modal-wide" style="max-width:880px;">
+        <div class="modal-head">
+          <h3 style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(a.name)}</h3>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <a class="btn btn-sm btn-primary" href="${esc(a.downloadUrl)}" target="_blank" rel="noopener">${ICONS.download} Tải về</a>
+            <button type="button" class="btn btn-sm btn-outline" id="btn-close-preview">${ICONS.close}</button>
+          </div>
+        </div>
+        <div>
+          ${
+            isPdf
+              ? `<iframe class="preview-frame" src="${esc(a.url)}" title="${esc(a.name)}"></iframe>`
+              : `<img class="preview-img" src="${esc(a.url)}" alt="${esc(a.name)}">`
+          }
+        </div>
+      </div>
+    </div>`;
+}
+
 function renderNotifModal() {
   if (!state.notifOpen) return '';
   const perm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
@@ -1606,7 +1780,10 @@ function renderNotifModal() {
           <button class="btn btn-sm btn-outline" type="button" id="notif-close">${ICONS.close}</button>
         </div>
         <div class="notif-banner">
-          <div>${permHtml}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+            ${permHtml}
+            ${state.installPrompt ? `<button type="button" class="btn btn-sm btn-outline" id="btn-install-pwa-modal">+ Cài ra màn hình chính</button>` : ''}
+          </div>
           ${state.unreadNotifications > 0 ? `<button type="button" class="btn btn-sm btn-outline" id="btn-notif-read-all">Đánh dấu đã đọc tất cả</button>` : ''}
         </div>
         <div class="notif-list">
@@ -1695,7 +1872,7 @@ function renderApp() {
       </div>
     </div>
     ${renderMobileBottomNav()}
-    ${renderNotifModal()}${renderComposeModal()}${renderAdminEditModal()}${renderOnboardingModal()}`;
+    ${renderPreviewModal()}${renderNotifModal()}${renderComposeModal()}${renderAdminEditModal()}${renderOnboardingModal()}`;
 }
 
 function render() {
@@ -1798,6 +1975,7 @@ function bindEvents() {
       if (res === 'granted') {
         toast('Đã bật thông báo thư mới trên thiết bị.', 'ok');
         playNotifChime();
+        subscribeWebPushIfAvailable();
       } else {
         toast('Bạn đã từ chối quyền thông báo trên trình duyệt.', 'err');
       }
@@ -1896,6 +2074,171 @@ function bindEvents() {
   document.getElementById('btn-refresh-list')?.addEventListener('click', async () => {
     await refreshInit();
     await loadFolder(state.folder, state.labelId);
+  });
+
+  const triggerInstallPwa = async () => {
+    if (!state.installPrompt) return;
+    state.installPrompt.prompt();
+    await state.installPrompt.userChoice.catch(() => {});
+    state.installPrompt = null;
+    render();
+  };
+  document.getElementById('btn-install-pwa')?.addEventListener('click', triggerInstallPwa);
+  document.getElementById('btn-install-pwa-modal')?.addEventListener('click', triggerInstallPwa);
+
+  // Filter chips & Advanced filter
+  document.querySelectorAll('[data-filter-toggle]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const k = btn.getAttribute('data-filter-toggle');
+      state.filters[k] = !state.filters[k];
+      loadFolder(state.folder, state.labelId);
+    });
+  });
+  document.getElementById('btn-toggle-adv-filter')?.addEventListener('click', () => {
+    state.filters.showAdv = !state.filters.showAdv;
+    render();
+  });
+  document.getElementById('btn-apply-adv-filter')?.addEventListener('click', () => {
+    state.filters.from = document.getElementById('flt-from')?.value.trim() || '';
+    state.filters.date_from = document.getElementById('flt-date-from')?.value || '';
+    state.filters.date_to = document.getElementById('flt-date-to')?.value || '';
+    loadFolder(state.folder, state.labelId);
+  });
+  document.getElementById('btn-clear-filters')?.addEventListener('click', () => {
+    state.filters = { unread: false, has_attachment: false, pinned: false, from: '', date_from: '', date_to: '', showAdv: false };
+    loadFolder(state.folder, state.labelId);
+  });
+
+  // Bulk checkboxes & actions
+  document.querySelectorAll('[data-chk-id]').forEach(chk => {
+    chk.addEventListener('click', e => e.stopPropagation());
+    chk.addEventListener('change', e => {
+      const id = Number(chk.getAttribute('data-chk-id'));
+      if (e.target.checked) {
+        if (!state.selectedIds.includes(id)) state.selectedIds.push(id);
+      } else {
+        state.selectedIds = state.selectedIds.filter(x => x !== id);
+      }
+      render();
+    });
+  });
+  document.getElementById('chk-select-all')?.addEventListener('change', e => {
+    state.selectedIds = e.target.checked ? state.messages.map(m => m.id) : [];
+    render();
+  });
+  document.getElementById('btn-bulk-clear')?.addEventListener('click', () => {
+    state.selectedIds = [];
+    render();
+  });
+  document.querySelectorAll('[data-bulk-act]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const act = btn.getAttribute('data-bulk-act');
+      if (act === 'delete_permanent' && !confirm(`Xóa vĩnh viễn ${state.selectedIds.length} thư đã chọn?`)) return;
+      try {
+        await api('/api/messages/bulk', { method: 'POST', body: JSON.stringify({ ids: state.selectedIds, action: act }) });
+        toast('Đã áp dụng thao tác hàng loạt.', 'ok');
+        state.selectedIds = [];
+        await refreshInit();
+        await loadFolder(state.folder, state.labelId);
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+  });
+  document.getElementById('btn-empty-folder')?.addEventListener('click', async () => {
+    const label = state.folder === 'spam' ? 'Thư rác' : 'Thùng rác';
+    if (!confirm(`Xóa vĩnh viễn toàn bộ thư trong ${label}? Không thể hoàn tác.`)) return;
+    try {
+      const res = await api('/api/messages/empty-folder', { method: 'POST', body: JSON.stringify({ folder: state.folder }) });
+      toast(`Đã dọn sạch ${res.deleted || 0} thư.`, 'ok');
+      await refreshInit();
+      await loadFolder(state.folder, state.labelId);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // Inline attachment preview
+  document.querySelectorAll('[data-prev-url]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.preventDefault();
+      state.previewAtt = {
+        url: btn.getAttribute('data-prev-url'),
+        name: btn.getAttribute('data-prev-name'),
+        type: btn.getAttribute('data-prev-type'),
+        downloadUrl: btn.getAttribute('data-dl-url'),
+      };
+      render();
+    });
+  });
+  document.getElementById('btn-close-preview')?.addEventListener('click', () => {
+    state.previewAtt = null;
+    render();
+  });
+  document.getElementById('preview-backdrop')?.addEventListener('click', e => {
+    if (e.target.id === 'preview-backdrop') {
+      state.previewAtt = null;
+      render();
+    }
+  });
+
+  // Pin, Snooze, Cancel Schedule
+  document.getElementById('btn-pin')?.addEventListener('click', async () => {
+    const m = state.selectedMessage;
+    if (!m) return;
+    await api(`/api/messages/${m.id}`, { method: 'PATCH', body: JSON.stringify({ is_pinned: !m.is_pinned }) });
+    toast(m.is_pinned ? 'Đã bỏ ghim thư.' : 'Đã ghim thư lên đầu hộp thư.', 'ok');
+    await openMessage(m.id);
+    await loadFolder(state.folder, state.labelId);
+  });
+  document.getElementById('btn-snooze')?.addEventListener('click', async () => {
+    const m = state.selectedMessage;
+    if (!m) return;
+    if (m.snoozed_until) {
+      await api(`/api/messages/${m.id}`, { method: 'PATCH', body: JSON.stringify({ snoozed_until: null, folder: 'inbox' }) });
+      toast('Đã đưa thư trở lại Hộp thư đến.', 'ok');
+      await refreshInit();
+      await loadFolder('inbox');
+      return;
+    }
+    const choice = prompt('Chọn thời gian nhắc lại:\n1 = 3 giờ nữa\n2 = Sáng mai (08:00)\n3 = Thứ Hai tuần tới (08:00)\nHoặc nhập dạng YYYY-MM-DD HH:MM', '2');
+    if (!choice) return;
+    let until = null;
+    const now = new Date();
+    if (choice.trim() === '1') {
+      until = new Date(now.getTime() + 3 * 3600 * 1000);
+    } else if (choice.trim() === '2') {
+      until = new Date(now);
+      until.setDate(until.getDate() + 1);
+      until.setHours(8, 0, 0, 0);
+    } else if (choice.trim() === '3') {
+      until = new Date(now);
+      const diff = (8 - until.getDay()) % 7 || 7;
+      until.setDate(until.getDate() + diff);
+      until.setHours(8, 0, 0, 0);
+    } else {
+      until = new Date(choice.trim().replace(' ', 'T'));
+    }
+    if (!until || Number.isNaN(until.getTime()) || until.getTime() <= Date.now()) {
+      toast('Thời gian nhắc lại không hợp lệ.', 'err');
+      return;
+    }
+    await api(`/api/messages/${m.id}`, { method: 'PATCH', body: JSON.stringify({ snoozed_until: until.toISOString() }) });
+    toast(`Đã tạm ẩn thư, sẽ nhắc lại lúc ${fmtDate(until.toISOString())}.`, 'ok');
+    await refreshInit();
+    await loadFolder(state.folder, state.labelId);
+  });
+  document.getElementById('btn-cancel-schedule')?.addEventListener('click', async () => {
+    const m = state.selectedMessage;
+    if (!m || !confirm('Hủy lịch gửi và chuyển thư này về Thư nháp?')) return;
+    try {
+      await api(`/api/messages/${m.id}/cancel-schedule`, { method: 'POST' });
+      toast('Đã hủy hẹn giờ gửi và lưu lại vào Thư nháp.', 'ok');
+      await refreshInit();
+      await loadFolder('drafts');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
   });
 
   document.querySelectorAll('[data-msg-id]').forEach(row => {
@@ -2202,6 +2545,80 @@ function bindEvents() {
   document.getElementById('chk-contact-footer')?.addEventListener('change', e => {
     if (state.compose) state.compose.includeContactFooter = Boolean(e.target.checked);
   });
+  document.getElementById('chk-schedule-send')?.addEventListener('change', e => {
+    if (!state.compose) return;
+    syncComposeFields();
+    state.compose.scheduleEnabled = Boolean(e.target.checked);
+    if (state.compose.scheduleEnabled && !state.compose.scheduledAt) {
+      const def = new Date(Date.now() + 3600 * 1000);
+      const pad = n => String(n).padStart(2, '0');
+      state.compose.scheduledAt = `${def.getFullYear()}-${pad(def.getMonth() + 1)}-${pad(def.getDate())}T${pad(def.getHours())}:${pad(def.getMinutes())}`;
+    }
+    render();
+  });
+  document.getElementById('input-schedule-at')?.addEventListener('change', e => {
+    if (state.compose) state.compose.scheduledAt = e.target.value;
+  });
+
+  // Gửi nhanh cả Ban
+  document.querySelectorAll('[data-add-dept]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (!state.compose) return;
+      syncComposeFields();
+      const code = btn.getAttribute('data-add-dept');
+      const dept = state.suggestDepts.find(d => d.code === code);
+      if (!dept) return;
+      const cur = state.compose.to.split(/[,;\s]+/).map(s => s.trim()).filter(Boolean);
+      const merged = Array.from(new Set([...cur, ...dept.emails]));
+      state.compose.to = merged.join(', ');
+      render();
+      toast(`Đã thêm ${dept.emails.length} thành viên ${dept.name}.`, 'ok');
+    });
+  });
+
+  // Gợi ý địa chỉ email tự động (Autocomplete To/Cc/Bcc)
+  document.querySelectorAll('[data-ac-field]').forEach(inp => {
+    const fieldName = inp.getAttribute('data-ac-field');
+    const drop = document.getElementById(`ac-drop-${fieldName}`);
+    if (!drop) return;
+    const renderDrop = () => {
+      const parts = inp.value.split(',');
+      const token = (parts[parts.length - 1] || '').trim().toLowerCase();
+      if (!token) { drop.style.display = 'none'; return; }
+      const hits = state.suggestPeople
+        .filter(p =>
+          p.email.toLowerCase().includes(token) ||
+          (p.display_name || '').toLowerCase().includes(token) ||
+          (p.department_name || '').toLowerCase().includes(token)
+        )
+        .slice(0, 7);
+      if (!hits.length) { drop.style.display = 'none'; return; }
+      drop.innerHTML = hits
+        .map(
+          p => `<button type="button" class="ac-item" data-pick-email="${esc(p.email)}">
+            <div><strong>${esc(p.display_name || p.email)}</strong><div style="font-size:11.5px;color:var(--muted);">${esc(p.email)}</div></div>
+            <span class="badge">${esc(p.department_name || p.position_name || '')}</span>
+          </button>`
+        )
+        .join('');
+      drop.style.display = 'block';
+      drop.querySelectorAll('[data-pick-email]').forEach(item => {
+        item.addEventListener('mousedown', ev => {
+          ev.preventDefault();
+          const email = item.getAttribute('data-pick-email');
+          const baseParts = inp.value.split(',').slice(0, -1).map(s => s.trim()).filter(Boolean);
+          if (!baseParts.includes(email)) baseParts.push(email);
+          inp.value = baseParts.join(', ') + ', ';
+          if (state.compose) state.compose[fieldName] = inp.value;
+          drop.style.display = 'none';
+          inp.focus();
+        });
+      });
+    };
+    inp.addEventListener('input', renderDrop);
+    inp.addEventListener('focus', renderDrop);
+    inp.addEventListener('blur', () => setTimeout(() => { drop.style.display = 'none'; }, 160));
+  });
 
   // Format-preserving Paste (Word / Google Docs / HTML)
   const wordEditor = document.getElementById('word-editor-box');
@@ -2355,6 +2772,17 @@ function bindEvents() {
   document.getElementById('compose-form')?.addEventListener('submit', async e => {
     e.preventDefault();
     syncComposeFields();
+    const schedInput = document.getElementById('input-schedule-at')?.value || state.compose.scheduledAt;
+    const isScheduledSend = Boolean(state.compose.scheduleEnabled && schedInput);
+    let scheduledIso = null;
+    if (isScheduledSend) {
+      const dt = new Date(schedInput);
+      if (Number.isNaN(dt.getTime()) || dt.getTime() <= Date.now() + 30000) {
+        toast('Vui lòng chọn thời điểm hẹn gửi lớn hơn hiện tại ít nhất 1 phút.', 'err');
+        return;
+      }
+      scheduledIso = dt.toISOString();
+    }
     const payload = {
       draft_id: state.compose.draft_id,
       to: state.compose.to,
@@ -2364,6 +2792,7 @@ function bindEvents() {
       html: state.compose.html,
       attachments: state.compose.attachments || [],
       include_contact_footer: state.compose.includeContactFooter,
+      ...(scheduledIso ? { scheduled_at: scheduledIso } : {}),
     };
     const plainCheck = (payload.subject + ' ' + payload.html.replace(/<[^>]+>/g, ' ')).toLowerCase();
     if (!payload.attachments.length && /đính kèm|dinh kem|gửi kèm|tệp kèm|file đính kèm/i.test(plainCheck)) {
@@ -2374,6 +2803,20 @@ function bindEvents() {
     if (composeAutoSaveTimer) { clearInterval(composeAutoSaveTimer); composeAutoSaveTimer = null; }
     state.compose = null;
     render();
+
+    if (scheduledIso) {
+      try {
+        await api('/api/messages/send', { method: 'POST', body: JSON.stringify(payload) });
+        toast(`Đã đặt lịch gửi thư lúc ${fmtDate(scheduledIso)}.`, 'ok');
+        await refreshInit();
+        await loadFolder('scheduled');
+      } catch (err) {
+        state.compose = savedDraftCompose;
+        toast(err.message || 'Đặt lịch gửi thất bại.', 'err');
+        render();
+      }
+      return;
+    }
 
     // Thanh đếm ngược Hoàn tác gửi 8 giây (Undo Send)
     const oldBar = document.getElementById('undo-send-bar');

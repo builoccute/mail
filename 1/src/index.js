@@ -401,12 +401,30 @@ async function maybeSendAutoReply(env, mailbox, senderEmail, originalSubject, me
 // ============================================================================
 async function processSendQueue(env) {
   const brand = getBrandConfig(env);
+  const nowIso = new Date().toISOString();
+  // Đánh thức các thư tạm ẩn (Snooze) đã đến giờ nhắc lại
+  try {
+    const { results: dueSnoozes } = await env.DB.prepare(
+      `SELECT m.id, m.subject, m.sender, mb.user_id
+       FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
+       WHERE m.snoozed_until IS NOT NULL AND m.snoozed_until <= ? LIMIT 20`
+    ).bind(nowIso).all();
+    for (const sm of dueSnoozes || []) {
+      await env.DB.prepare(
+        "UPDATE messages SET snoozed_until = NULL, folder = 'inbox', is_read = 0 WHERE id = ?"
+      ).bind(sm.id).run();
+      await notify(env, sm.user_id, `Nhắc lại thư: ${sm.subject || '(Không có tiêu đề)'}`, `Từ ${sm.sender}`, 'snooze');
+    }
+  } catch (se) {
+    console.warn('SNOOZE_WAKE_WARN', se?.message || se);
+  }
+
   const { results: items } = await env.DB.prepare(
     `SELECT * FROM send_queue
-     WHERE status IN ('queued', 'retrying')
+     WHERE status IN ('queued', 'retrying', 'scheduled')
        AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
      ORDER BY id ASC LIMIT 10`
-  ).bind(new Date().toISOString()).all();
+  ).bind(nowIso).all();
 
   for (const item of items || []) {
     const to = JSON.parse(item.to_json || '[]');
@@ -423,13 +441,12 @@ async function processSendQueue(env) {
         'SELECT filename, content_type, storage_key FROM attachments WHERE message_id = ?'
       ).bind(item.message_id).all().catch(() => ({ results: [] }));
       for (const a of attRows || []) {
-        const obj = await getObject(env, a.storage_key).catch(() => null);
-        if (obj) {
-          const bytes = new Uint8Array(await obj.arrayBuffer());
+        const resObj = await getDecompressedBytes(env, a.storage_key).catch(() => null);
+        if (resObj?.bytes) {
           queuedAtts.push({
             filename: a.filename,
             contentType: a.content_type || 'application/octet-stream',
-            base64: uint8ArrayToBase64(bytes),
+            base64: uint8ArrayToBase64(resObj.bytes),
           });
         }
       }
@@ -453,8 +470,11 @@ async function processSendQueue(env) {
       ).bind(attempts, result.providerMessageId, item.id).run();
       if (item.message_id) {
         await env.DB.prepare(
-          "UPDATE messages SET status = 'sent', provider_message_id = ? WHERE id = ?"
+          "UPDATE messages SET folder = 'sent', status = 'sent', sent_at = CURRENT_TIMESTAMP, scheduled_at = NULL, provider_message_id = ? WHERE id = ?"
         ).bind(result.providerMessageId, item.message_id).run();
+      }
+      if (item.status === 'scheduled') {
+        await notify(env, item.user_id, `Đã gửi thư hẹn giờ: ${item.subject}`, `Tới: ${to.join(', ')}`, 'mail');
       }
       await env.DB.prepare(
         'INSERT INTO delivery_events (message_id, operation_id, event_type, recipient, detail) VALUES (?, ?, ?, ?, ?)'
@@ -748,12 +768,16 @@ async function handleApi(request, env, ctx) {
     const resObj = await getDecompressedBytes(env, att.storage_key);
     if (!resObj) return notFound('Tệp không còn tồn tại trong kho lưu trữ.');
     const safeName = sanitizeFilename(att.filename);
+    const wantInline = url.searchParams.get('inline') === '1';
+    const ct = att.content_type || 'application/octet-stream';
+    const safeInlineTypes = /^(image\/(jpeg|jpg|png|gif|webp)|application\/pdf|text\/plain)$/i;
+    const disp = wantInline && safeInlineTypes.test(ct) ? 'inline' : 'attachment';
     return applySecurityHeaders(
       new Response(resObj.bytes, {
         status: 200,
         headers: {
-          'Content-Type': att.content_type || 'application/octet-stream',
-          'Content-Disposition': `attachment; filename="${safeName}"`,
+          'Content-Type': ct,
+          'Content-Disposition': `${disp}; filename="${safeName}"`,
           'Cache-Control': 'private, max-age=300',
         },
       })
@@ -777,13 +801,14 @@ async function handleApi(request, env, ctx) {
       density: 'comfortable',
       reading_pane: 'right',
     };
-    const counts = { inbox: 0, sent: 0, drafts: 0, starred: 0, archive: 0, spam: 0, trash: 0, unread_inbox: 0 };
+    const nowIsoInit = new Date().toISOString();
+    const counts = { inbox: 0, sent: 0, drafts: 0, starred: 0, archive: 0, spam: 0, trash: 0, scheduled: 0, snoozed: 0, unread_inbox: 0 };
     if (mailboxIds.length) {
       const ph = mailboxIds.map(() => '?').join(',');
       const { results: folderRows } = await env.DB.prepare(
         `SELECT folder, COUNT(*) AS total, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread
-         FROM messages WHERE mailbox_id IN (${ph}) GROUP BY folder`
-      ).bind(...mailboxIds).all();
+         FROM messages WHERE mailbox_id IN (${ph}) AND (snoozed_until IS NULL OR snoozed_until <= ?) GROUP BY folder`
+      ).bind(...mailboxIds, nowIsoInit).all();
       for (const r of folderRows || []) {
         if (r.folder in counts) counts[r.folder] = Number(r.total || 0);
         if (r.folder === 'inbox') counts.unread_inbox = Number(r.unread || 0);
@@ -792,6 +817,10 @@ async function handleApi(request, env, ctx) {
         `SELECT COUNT(*) AS c FROM messages WHERE mailbox_id IN (${ph}) AND is_starred = 1 AND folder != 'trash'`
       ).bind(...mailboxIds).first();
       counts.starred = Number(starRow?.c || 0);
+      const snoozeRow = await env.DB.prepare(
+        `SELECT COUNT(*) AS c FROM messages WHERE mailbox_id IN (${ph}) AND snoozed_until IS NOT NULL AND snoozed_until > ?`
+      ).bind(...mailboxIds, nowIsoInit).first();
+      counts.snoozed = Number(snoozeRow?.c || 0);
     }
     const draftCount = await env.DB.prepare('SELECT COUNT(*) AS c FROM compose_drafts WHERE user_id = ?').bind(user.id).first();
     counts.drafts = Number(draftCount?.c || 0);
@@ -838,20 +867,194 @@ async function handleApi(request, env, ctx) {
     }, 200, { 'Cache-Control': 'no-store' });
   }
 
-  // ---- Kiểm tra thư mới siêu nhẹ (Auto-polling 5s) ----
+  // ---- Cấu hình & đăng ký Web Push (PWA) ----
+  if (path === '/api/push/config' && method === 'GET') {
+    const pub = String(env.VAPID_PUBLIC_KEY || '').trim();
+    return json({ ok: true, enabled: Boolean(pub), publicKey: pub });
+  }
+  if (path === '/api/push/subscribe' && method === 'POST') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const endpoint = String(body.endpoint || '').trim();
+    if (!endpoint) return badRequest('Thiếu endpoint thông báo.');
+    await env.DB.prepare(
+      `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, user_agent)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth, user_agent = excluded.user_agent`
+    ).bind(
+      user.id,
+      endpoint,
+      String(body.keys?.p256dh || ''),
+      String(body.keys?.auth || ''),
+      String(request.headers.get('user-agent') || '').slice(0, 200)
+    ).run();
+    return json({ ok: true });
+  }
+  if (path === '/api/push/unsubscribe' && method === 'POST') {
+    const body = await bodyJson(request).catch(() => ({}));
+    const endpoint = String(body.endpoint || '').trim();
+    if (endpoint) {
+      await env.DB.prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?').bind(endpoint, user.id).run();
+    }
+    return json({ ok: true });
+  }
+
+  // ---- Gợi ý người nhận (Danh bạ + Thành viên nội bộ + Nhóm Ban) ----
+  if (path === '/api/recipients/suggest' && method === 'GET') {
+    const { results: myContacts } = await env.DB.prepare(
+      'SELECT email, display_name, department_name FROM contacts WHERE owner_user_id = ? ORDER BY display_name ASC'
+    ).bind(user.id).all();
+    const { results: orgUsers } = await env.DB.prepare(
+      `SELECT u.email, u.display_name, u.department_code,
+              COALESCE(d.name, u.department_code) AS department_name,
+              COALESCE(p.name, u.position_code) AS position_name
+       FROM users u
+       LEFT JOIN departments d ON d.code = u.department_code
+       LEFT JOIN department_positions p ON p.code = u.position_code
+       WHERE u.status = 'active'
+       ORDER BY d.sort_order ASC, u.display_name ASC`
+    ).all();
+    const map = new Map();
+    for (const u of orgUsers || []) {
+      map.set(u.email.toLowerCase(), {
+        email: u.email,
+        display_name: u.display_name,
+        department_name: u.department_name || '',
+        position_name: u.position_name || '',
+        internal: true,
+      });
+    }
+    for (const c of myContacts || []) {
+      const k = c.email.toLowerCase();
+      if (!map.has(k)) {
+        map.set(k, {
+          email: c.email,
+          display_name: c.display_name || c.email,
+          department_name: c.department_name || '',
+          position_name: 'Danh bạ',
+          internal: false,
+        });
+      }
+    }
+    const deptGroups = new Map();
+    for (const u of orgUsers || []) {
+      const code = u.department_code || 'khac';
+      if (!deptGroups.has(code)) {
+        deptGroups.set(code, { code, name: u.department_name || code, emails: [] });
+      }
+      deptGroups.get(code).emails.push(u.email);
+    }
+    return json({
+      ok: true,
+      people: Array.from(map.values()),
+      departments: Array.from(deptGroups.values()).filter(d => d.emails.length > 0),
+    });
+  }
+
+  // ---- Thao tác hàng loạt trên nhiều thư ----
+  if (path === '/api/messages/bulk' && method === 'POST') {
+    if (!mailboxIds.length) return json({ ok: true, affected: 0 });
+    const body = await bodyJson(request).catch(() => ({}));
+    const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(n => n > 0).slice(0, 100) : [];
+    const action = String(body.action || '').trim();
+    if (!ids.length) return badRequest('Vui lòng chọn ít nhất một thư.');
+    const mbPh = mailboxIds.map(() => '?').join(',');
+    const idPh = ids.map(() => '?').join(',');
+    const baseWhere = `id IN (${idPh}) AND mailbox_id IN (${mbPh})`;
+    const baseArgs = [...ids, ...mailboxIds];
+
+    if (action === 'read') {
+      await env.DB.prepare(`UPDATE messages SET is_read = 1 WHERE ${baseWhere}`).bind(...baseArgs).run();
+    } else if (action === 'unread') {
+      await env.DB.prepare(`UPDATE messages SET is_read = 0 WHERE ${baseWhere}`).bind(...baseArgs).run();
+    } else if (action === 'star') {
+      await env.DB.prepare(`UPDATE messages SET is_starred = 1 WHERE ${baseWhere}`).bind(...baseArgs).run();
+    } else if (action === 'unstar') {
+      await env.DB.prepare(`UPDATE messages SET is_starred = 0 WHERE ${baseWhere}`).bind(...baseArgs).run();
+    } else if (action === 'pin') {
+      await env.DB.prepare(`UPDATE messages SET is_pinned = 1 WHERE ${baseWhere}`).bind(...baseArgs).run();
+    } else if (action === 'unpin') {
+      await env.DB.prepare(`UPDATE messages SET is_pinned = 0 WHERE ${baseWhere}`).bind(...baseArgs).run();
+    } else if (['archive', 'spam', 'trash', 'inbox'].includes(action)) {
+      await env.DB.prepare(`UPDATE messages SET folder = ?, snoozed_until = NULL WHERE ${baseWhere}`).bind(action, ...baseArgs).run();
+    } else if (action === 'label') {
+      const lid = Number(body.label_id || 0);
+      const own = await env.DB.prepare('SELECT id FROM labels WHERE id = ? AND user_id = ?').bind(lid, user.id).first();
+      if (!own) return badRequest('Nhãn không hợp lệ.');
+      const { results: validMsgs } = await env.DB.prepare(`SELECT id FROM messages WHERE ${baseWhere}`).bind(...baseArgs).all();
+      for (const m of validMsgs || []) {
+        await env.DB.prepare('INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?, ?)').bind(m.id, lid).run();
+      }
+    } else if (action === 'delete_permanent') {
+      const { results: targets } = await env.DB.prepare(`SELECT id, storage_key FROM messages WHERE ${baseWhere}`).bind(...baseArgs).all();
+      const keys = [];
+      for (const m of targets || []) {
+        if (m.storage_key) keys.push(m.storage_key);
+        const { results: atts } = await env.DB.prepare('SELECT storage_key FROM attachments WHERE message_id = ?').bind(m.id).all();
+        for (const a of atts || []) if (a.storage_key) keys.push(a.storage_key);
+        await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(m.id).run();
+      }
+      if (keys.length) await deleteObjects(env, keys);
+    } else {
+      return badRequest('Hành động hàng loạt không hợp lệ.');
+    }
+    return json({ ok: true, affected: ids.length });
+  }
+
+  // ---- Dọn sạch Thùng rác hoặc Thư rác ----
+  if (path === '/api/messages/empty-folder' && method === 'POST') {
+    if (!mailboxIds.length) return json({ ok: true, deleted: 0 });
+    const body = await bodyJson(request).catch(() => ({}));
+    const folder = body.folder === 'spam' ? 'spam' : 'trash';
+    const ph = mailboxIds.map(() => '?').join(',');
+    const { results: targets } = await env.DB.prepare(
+      `SELECT id, storage_key FROM messages WHERE mailbox_id IN (${ph}) AND folder = ?`
+    ).bind(...mailboxIds, folder).all();
+    const keys = [];
+    for (const m of targets || []) {
+      if (m.storage_key) keys.push(m.storage_key);
+      const { results: atts } = await env.DB.prepare('SELECT storage_key FROM attachments WHERE message_id = ?').bind(m.id).all();
+      for (const a of atts || []) if (a.storage_key) keys.push(a.storage_key);
+      await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(m.id).run();
+    }
+    if (keys.length) await deleteObjects(env, keys);
+    return json({ ok: true, deleted: (targets || []).length });
+  }
+
+  // ---- Hủy thư hẹn giờ gửi ----
+  const cancelSchedMatch = path.match(/^\/api\/messages\/(\d+)\/cancel-schedule$/);
+  if (cancelSchedMatch && method === 'POST') {
+    const id = Number(cancelSchedMatch[1]);
+    if (!mailboxIds.length) return notFound();
+    const ph = mailboxIds.map(() => '?').join(',');
+    const msg = await env.DB.prepare(`SELECT * FROM messages WHERE id = ? AND mailbox_id IN (${ph}) AND folder = 'scheduled'`).bind(id, ...mailboxIds).first();
+    if (!msg) return notFound('Không tìm thấy thư hẹn gửi.');
+    const qRow = await env.DB.prepare("SELECT html_body, text_body FROM send_queue WHERE message_id = ? AND status = 'scheduled' LIMIT 1").bind(id).first().catch(() => null);
+    await env.DB.prepare("DELETE FROM send_queue WHERE message_id = ? AND status = 'scheduled'").bind(id).run();
+    // Chuyển lại thành thư nháp để không mất nội dung
+    await env.DB.prepare(
+      'INSERT INTO compose_drafts (user_id, mailbox_id, to_json, cc_json, bcc_json, subject, body_text, body_html) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(user.id, msg.mailbox_id, msg.recipients_json, msg.cc_json, msg.bcc_json, msg.subject, qRow?.text_body || msg.preview || '', qRow?.html_body || '').run();
+    await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(id).run();
+    if (msg.storage_key) await deleteObjects(env, [msg.storage_key]);
+    return json({ ok: true, moved_to_drafts: true });
+  }
+
+  // ---- Kiểm tra thư mới siêu nhẹ (Auto-polling 5s + chạy tác vụ hẹn giờ/tạm ẩn) ----
   if (path === '/api/mail/pulse' && method === 'GET') {
+    await processSendQueue(env).catch(() => {});
     let totalInbox = 0;
     let unreadInbox = 0;
     let latestInboxId = 0;
     let latestMessage = null;
     if (mailboxIds.length) {
       const ph = mailboxIds.map(() => '?').join(',');
+      const nowIsoPulse = new Date().toISOString();
       const stat = await env.DB.prepare(
         `SELECT COUNT(*) AS total,
                 SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread,
                 MAX(id) AS latest_id
-         FROM messages WHERE mailbox_id IN (${ph}) AND folder = 'inbox'`
-      ).bind(...mailboxIds).first();
+         FROM messages WHERE mailbox_id IN (${ph}) AND folder = 'inbox' AND (snoozed_until IS NULL OR snoozed_until <= ?)`
+      ).bind(...mailboxIds, nowIsoPulse).first();
       totalInbox = Number(stat?.total || 0);
       unreadInbox = Number(stat?.unread || 0);
       latestInboxId = Number(stat?.latest_id || 0);
@@ -895,25 +1098,56 @@ async function handleApi(request, env, ctx) {
     return json({ ok: true });
   }
 
-  // ---- Danh sách thư ----
+  // ---- Danh sách thư (Hỗ trợ Ghim, Tạm ẩn, Hẹn gửi & Bộ lọc nâng cao) ----
   if (path === '/api/messages' && method === 'GET') {
     if (!mailboxIds.length) return json({ ok: true, messages: [] });
     const folder = url.searchParams.get('folder') || 'inbox';
     const q = String(url.searchParams.get('q') || '').trim();
     const labelId = Number(url.searchParams.get('labelId') || 0);
+    const unreadOnly = url.searchParams.get('unread') === '1';
+    const hasAtt = url.searchParams.get('has_attachment') === '1';
+    const pinnedOnly = url.searchParams.get('pinned') === '1';
+    const fromFilter = String(url.searchParams.get('from') || '').trim().toLowerCase();
+    const dateFrom = String(url.searchParams.get('date_from') || '').trim();
+    const dateTo = String(url.searchParams.get('date_to') || '').trim();
     const limit = Math.min(100, Math.max(10, Number(url.searchParams.get('limit') || 50)));
     const ph = mailboxIds.map(() => '?').join(',');
     const params = [...mailboxIds];
+    const nowIsoList = new Date().toISOString();
     let where = `m.mailbox_id IN (${ph})`;
+    let orderBy = 'm.is_pinned DESC, m.id DESC';
 
     if (labelId > 0) {
       where += ` AND EXISTS (SELECT 1 FROM message_labels ml WHERE ml.message_id = m.id AND ml.label_id = ?)`;
       params.push(labelId);
     } else if (folder === 'starred') {
       where += ` AND m.is_starred = 1 AND m.folder != 'trash'`;
+    } else if (folder === 'snoozed') {
+      where += ` AND m.snoozed_until IS NOT NULL AND m.snoozed_until > ?`;
+      params.push(nowIsoList);
+      orderBy = 'm.snoozed_until ASC';
+    } else if (folder === 'scheduled') {
+      where += ` AND m.folder = 'scheduled'`;
+      orderBy = 'm.scheduled_at ASC, m.id DESC';
     } else if (FOLDERS.includes(folder)) {
-      where += ` AND m.folder = ?`;
-      params.push(folder);
+      where += ` AND m.folder = ? AND (m.snoozed_until IS NULL OR m.snoozed_until <= ?)`;
+      params.push(folder, nowIsoList);
+    }
+
+    if (unreadOnly) where += ` AND m.is_read = 0`;
+    if (hasAtt) where += ` AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id)`;
+    if (pinnedOnly) where += ` AND m.is_pinned = 1`;
+    if (fromFilter) {
+      where += ` AND lower(m.sender) LIKE ?`;
+      params.push(`%${fromFilter}%`);
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) {
+      where += ` AND substr(COALESCE(m.received_at, m.sent_at, m.created_at), 1, 10) >= ?`;
+      params.push(dateFrom);
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateTo)) {
+      where += ` AND substr(COALESCE(m.received_at, m.sent_at, m.created_at), 1, 10) <= ?`;
+      params.push(dateTo);
     }
 
     if (q) {
@@ -925,15 +1159,15 @@ async function handleApi(request, env, ctx) {
     params.push(limit);
     const { results } = await env.DB.prepare(
       `SELECT m.id, m.mailbox_id, m.direction, m.folder, m.sender, m.recipients_json, m.cc_json,
-              m.subject, m.preview, m.raw_size, m.is_read, m.is_starred, m.recalled_at, m.status,
+              m.subject, m.preview, m.raw_size, m.is_read, m.is_starred, m.is_pinned, m.snoozed_until, m.scheduled_at, m.recalled_at, m.status,
               m.sent_at, m.received_at, m.created_at,
               (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count
        FROM messages m
        WHERE ${where}
-       ORDER BY m.id DESC LIMIT ?`
+       ORDER BY ${orderBy} LIMIT ?`
     ).bind(...params).all();
 
-    return json({ ok: true, messages: results || [] });
+    return json({ ok: true, messages: results || [] }, 200, { 'Cache-Control': 'no-store' });
   }
 
   // ---- Chi tiết thư ----
@@ -1041,6 +1275,11 @@ async function handleApi(request, env, ctx) {
     const vals = [];
     if (typeof body.is_read === 'boolean') { sets.push('is_read = ?'); vals.push(body.is_read ? 1 : 0); }
     if (typeof body.is_starred === 'boolean') { sets.push('is_starred = ?'); vals.push(body.is_starred ? 1 : 0); }
+    if (typeof body.is_pinned === 'boolean') { sets.push('is_pinned = ?'); vals.push(body.is_pinned ? 1 : 0); }
+    if (body.snoozed_until !== undefined) {
+      sets.push('snoozed_until = ?');
+      vals.push(body.snoozed_until ? String(body.snoozed_until) : null);
+    }
     if (body.folder && FOLDERS.includes(body.folder)) { sets.push('folder = ?'); vals.push(body.folder); }
     if (sets.length) {
       await env.DB.prepare(`UPDATE messages SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, id).run();
@@ -1380,6 +1619,52 @@ async function handleApi(request, env, ctx) {
 
     const nowIso = new Date().toISOString();
     const preview = makePreview(textBody);
+    const scheduledRaw = body.scheduled_at ? new Date(String(body.scheduled_at)) : null;
+    const isScheduled = Boolean(scheduledRaw && !Number.isNaN(scheduledRaw.getTime()) && scheduledRaw.getTime() > Date.now() + 30000);
+    const scheduledIso = isScheduled ? scheduledRaw.toISOString() : null;
+
+    if (isScheduled) {
+      const insSched = await env.DB.prepare(
+        `INSERT INTO messages (mailbox_id, direction, folder, message_id_header, thread_key, sender, recipients_json, cc_json, bcc_json, subject, preview, storage_key, raw_size, is_read, status, scheduled_at)
+         VALUES (?, 'outbound', 'scheduled', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'scheduled', ?)`
+      ).bind(
+        fromMb.id,
+        msgIdHeader,
+        subject.replace(/^(re|fwd|fw):\s*/i, '').trim().slice(0, 180) || msgIdHeader,
+        fromMb.address,
+        JSON.stringify(to),
+        JSON.stringify(cc),
+        JSON.stringify(bcc),
+        subject,
+        preview,
+        storageKey,
+        mimeBytes.byteLength,
+        scheduledIso
+      ).run();
+      const schedMsgId = insSched.meta.last_row_id;
+      for (const a of preparedAtts) {
+        const attKey = `att/${fromMb.id}/${schedMsgId}/${randomToken(8)}-${a.filename}`;
+        const digest = await sha256Hex(a.bytes);
+        await putCompressedObject(env, attKey, a.bytes, { contentType: a.contentType, contentDisposition: `attachment; filename="${a.filename}"` });
+        await env.DB.prepare(
+          'INSERT INTO attachments (message_id, filename, content_type, size, storage_key, sha256) VALUES (?, ?, ?, ?, ?, ?)'
+        ).bind(schedMsgId, a.filename, a.contentType, a.bytes.byteLength, attKey, digest).run();
+      }
+      const opId = `sched-${crypto.randomUUID()}`;
+      await env.DB.prepare(
+        `INSERT INTO send_queue (operation_id, user_id, mailbox_id, message_id, from_address, to_json, cc_json, bcc_json, subject, mime_storage_key, html_body, text_body, status, next_attempt_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?)`
+      ).bind(
+        opId, user.id, fromMb.id, schedMsgId, fromHeader,
+        JSON.stringify(to), JSON.stringify(cc), JSON.stringify(bcc),
+        subject, storageKey, rawHtml, textBody, scheduledIso
+      ).run();
+      if (body.draft_id) {
+        await env.DB.prepare('DELETE FROM compose_drafts WHERE id = ? AND user_id = ?').bind(Number(body.draft_id), user.id).run();
+      }
+      return json({ ok: true, scheduled: true, scheduled_at: scheduledIso, message_id: schedMsgId });
+    }
+
     const ins = await env.DB.prepare(
       `INSERT INTO messages (mailbox_id, direction, folder, message_id_header, thread_key, sender, recipients_json, cc_json, bcc_json, subject, preview, storage_key, raw_size, is_read, status, sent_at)
        VALUES (?, 'outbound', 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'sending', ?)`
