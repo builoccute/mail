@@ -347,7 +347,7 @@ function renderAuth() {
             <form id="login-form">
               <div class="field">
                 <label for="login-email">Địa chỉ email</label>
-                <input id="login-email" class="input" type="email" required autocomplete="username" placeholder="ten@nhahanngu.io.vn">
+                <input id="login-email" class="input" type="text" required autocomplete="username" placeholder="ten@nhahanngu.io.vn">
               </div>
               <div class="field">
                 <label for="login-pass">Mật khẩu</label>

@@ -62,11 +62,16 @@ import {
 } from './lib/mail.js';
 import { inspectDomainDns, sendViaResend } from './lib/transport.js';
 import { ensureSystemTemplates } from './lib/templates.js';
+import { ensureDatabaseSchema } from './lib/schema-init.js';
 import { redirectToVerifiedHub } from './lib/verified-bridge.js';
 
 let templatesBootstrapped = false;
 
 async function ensureBootstrapped(env) {
+  if (!env?.DB) {
+    throw new Error('MISSING_D1_BINDING');
+  }
+  await ensureDatabaseSchema(env.DB);
   if (templatesBootstrapped) return;
   try {
     await ensureSystemTemplates(env.DB);
@@ -418,6 +423,8 @@ async function handleApi(request, env, ctx) {
       affiliation: brand.affiliation,
       domain: brand.primaryDomain,
       verified_hub: brand.verifiedHubUrl,
+      db_bound: Boolean(env.DB),
+      r2_bound: Boolean(env.MAIL_STORAGE),
       admin_configured: getEnvAdminCredentials(env).configured,
     });
   }
@@ -553,7 +560,8 @@ async function handleApi(request, env, ctx) {
     if (!body) return badRequest('Dữ liệu đăng nhập không hợp lệ.');
     const email = normalizeEmail(body.email);
     const password = String(body.password || '');
-    if (!isValidEmail(email) || !password) return badRequest('Vui lòng nhập đầy đủ email và mật khẩu.');
+    const envAdminEmail = getEnvAdminCredentials(env).email;
+    if ((!isValidEmail(email) && email !== envAdminEmail) || !password) return badRequest('Vui lòng nhập đầy đủ email và mật khẩu.');
 
     const rateKey = `login:${ip}:${email}`;
     const limit = await checkLoginRateLimit(env.DB, rateKey);
@@ -1799,7 +1807,10 @@ export default {
         return await handleApi(request, env, ctx);
       } catch (err) {
         console.error('API_ERROR', path, err?.message || err);
-        return json({ ok: false, error: 'Hệ thống gặp sự cố tạm thời. Vui lòng thử lại.' }, 500);
+        const msg = err?.message === 'MISSING_D1_BINDING'
+          ? 'Chưa gắn kết nối cơ sở dữ liệu (binding DB) trên máy chủ.'
+          : 'Hệ thống gặp sự cố tạm thời. Vui lòng thử lại.';
+        return json({ ok: false, error: msg }, 500);
       }
     }
 
