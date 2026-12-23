@@ -800,6 +800,17 @@ async function handleApi(request, env, ctx) {
       'SELECT id, name, color FROM labels WHERE user_id = ? ORDER BY name ASC'
     ).bind(user.id).all();
     const usedBytes = await getStorageUsageBytes(env, user.id);
+    const notifRow = await env.DB.prepare(
+      'SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND is_read = 0'
+    ).bind(user.id).first();
+    let latestInboxId = 0;
+    if (mailboxIds.length) {
+      const ph = mailboxIds.map(() => '?').join(',');
+      const latRow = await env.DB.prepare(
+        `SELECT MAX(id) AS id FROM messages WHERE mailbox_id IN (${ph}) AND folder = 'inbox'`
+      ).bind(...mailboxIds).first();
+      latestInboxId = Number(latRow?.id || 0);
+    }
 
     return json({
       ok: true,
@@ -820,9 +831,68 @@ async function handleApi(request, env, ctx) {
       mailboxes,
       preferences: pref,
       counts,
+      unread_notifications: Number(notifRow?.c || 0),
+      latest_inbox_id: latestInboxId,
       labels: labels || [],
       storage: { used_bytes: usedBytes, quota_bytes: user.quota_bytes },
-    });
+    }, 200, { 'Cache-Control': 'no-store' });
+  }
+
+  // ---- Kiểm tra thư mới siêu nhẹ (Auto-polling 5s) ----
+  if (path === '/api/mail/pulse' && method === 'GET') {
+    let totalInbox = 0;
+    let unreadInbox = 0;
+    let latestInboxId = 0;
+    let latestMessage = null;
+    if (mailboxIds.length) {
+      const ph = mailboxIds.map(() => '?').join(',');
+      const stat = await env.DB.prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread,
+                MAX(id) AS latest_id
+         FROM messages WHERE mailbox_id IN (${ph}) AND folder = 'inbox'`
+      ).bind(...mailboxIds).first();
+      totalInbox = Number(stat?.total || 0);
+      unreadInbox = Number(stat?.unread || 0);
+      latestInboxId = Number(stat?.latest_id || 0);
+      if (latestInboxId > 0) {
+        latestMessage = await env.DB.prepare(
+          'SELECT id, sender, subject, preview, received_at, created_at FROM messages WHERE id = ?'
+        ).bind(latestInboxId).first();
+      }
+    }
+    const notifRow = await env.DB.prepare(
+      'SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND is_read = 0'
+    ).bind(user.id).first();
+    return json({
+      ok: true,
+      total_inbox: totalInbox,
+      unread_inbox: unreadInbox,
+      latest_inbox_id: latestInboxId,
+      unread_notifications: Number(notifRow?.c || 0),
+      latest_message: latestMessage,
+    }, 200, { 'Cache-Control': 'no-store' });
+  }
+
+  // ---- Trung tâm Thông báo (Notifications) ----
+  if (path === '/api/notifications' && method === 'GET') {
+    const { results } = await env.DB.prepare(
+      'SELECT id, type, title, body, is_read, created_at FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 40'
+    ).bind(user.id).all();
+    const unreadCount = (results || []).filter(n => !n.is_read).length;
+    return json({ ok: true, notifications: results || [], unread_count: unreadCount }, 200, { 'Cache-Control': 'no-store' });
+  }
+
+  if (path === '/api/notifications/read-all' && method === 'POST') {
+    await env.DB.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0').bind(user.id).run();
+    return json({ ok: true });
+  }
+
+  const notifReadMatch = path.match(/^\/api\/notifications\/(\d+)\/read$/);
+  if (notifReadMatch && method === 'POST') {
+    const nid = Number(notifReadMatch[1]);
+    await env.DB.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').bind(nid, user.id).run();
+    return json({ ok: true });
   }
 
   // ---- Danh sách thư ----

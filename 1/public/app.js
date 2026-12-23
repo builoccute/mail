@@ -23,6 +23,7 @@ const ICONS = {
   undo: '<svg class="ico" viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 00-4-4H4"/></svg>',
   download: '<svg class="ico" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
   close: '<svg class="ico" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+  bell: '<svg class="ico" viewBox="0 0 24 24"><path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 01-3.46 0"/></svg>',
 };
 
 const state = {
@@ -61,9 +62,166 @@ const state = {
   storageSummary: null,
   onboardingDismissed: false,
   reactSendEmail: true,
+  unreadNotifications: 0,
+  notifications: [],
+  notifOpen: false,
+  latestInboxId: 0,
 };
 let composeAutoSaveTimer = null;
 let undoSendTimer = null;
+let mailPulseTimer = null;
+let pulseInFlight = false;
+let pollerBound = false;
+
+function updateDocumentTitle() {
+  const unread = Number(state.counts?.unread_inbox || 0);
+  document.title = unread > 0 ? `(${unread}) Thư điện tử Nhà Hán Ngữ` : 'Thư điện tử Nhà Hán Ngữ';
+}
+
+function playNotifChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const playTone = (freq, start, dur) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.08, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + dur);
+    };
+    playTone(880, now, 0.16);
+    playTone(1174.66, now + 0.12, 0.22);
+    setTimeout(() => ctx.close().catch(() => {}), 500);
+  } catch {}
+}
+
+function triggerBrowserNotification(title, body, messageId = null) {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  try {
+    const n = new Notification(title, {
+      body: body || 'Bạn có thư mới trong hộp thư Nhà Hán Ngữ.',
+      icon: '/app-icon-192.png',
+      tag: messageId ? `nhn-mail-${messageId}` : 'nhn-mail-new',
+    });
+    n.onclick = () => {
+      window.focus();
+      if (messageId) openMessage(messageId).catch(() => {});
+      n.close();
+    };
+  } catch {}
+}
+
+function syncBadgesInDom() {
+  updateDocumentTitle();
+  const bellBtn = document.getElementById('btn-notif-bell');
+  if (bellBtn) {
+    let badge = bellBtn.querySelector('.bell-badge');
+    if (state.unreadNotifications > 0) {
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'bell-badge';
+        bellBtn.appendChild(badge);
+      }
+      badge.textContent = state.unreadNotifications > 99 ? '99+' : String(state.unreadNotifications);
+    } else if (badge) {
+      badge.remove();
+    }
+  }
+}
+
+async function pollMailPulse() {
+  if (!state.user || document.hidden || pulseInFlight) return;
+  pulseInFlight = true;
+  try {
+    const p = await api('/api/mail/pulse');
+    const prevLatest = Number(state.latestInboxId || 0);
+    const prevTotal = Number(state.counts.inbox || 0);
+    const prevUnread = Number(state.counts.unread_inbox || 0);
+    const prevNotif = Number(state.unreadNotifications || 0);
+
+    const newLatest = Number(p.latest_inbox_id || 0);
+    const newTotal = Number(p.total_inbox || 0);
+    const newUnread = Number(p.unread_inbox || 0);
+    const newNotif = Number(p.unread_notifications || 0);
+
+    const hasNewMail = newLatest > prevLatest && (prevLatest > 0 || newTotal > prevTotal);
+
+    state.latestInboxId = newLatest;
+    state.counts.inbox = newTotal;
+    state.counts.unread_inbox = newUnread;
+    state.unreadNotifications = newNotif;
+
+    if (hasNewMail) {
+      const lm = p.latest_message;
+      playNotifChime();
+      const title = lm ? `Thư mới từ ${lm.sender}` : 'Bạn có thư mới';
+      const body = lm ? (lm.subject || '(Không có tiêu đề)') : 'Hộp thư đến vừa tiếp nhận thư mới.';
+      toast(`${title}: ${body}`, 'ok');
+      triggerBrowserNotification(title, body, lm?.id || null);
+
+      if (state.view === 'mail' && state.folder === 'inbox' && !state.labelId && !state.search && !state.compose) {
+        const res = await api('/api/messages?folder=inbox').catch(() => null);
+        if (res?.messages) state.messages = res.messages;
+        render();
+      } else {
+        syncBadgesInDom();
+      }
+    } else if (newTotal !== prevTotal || newUnread !== prevUnread || newNotif !== prevNotif) {
+      if (!state.compose && state.view === 'mail' && state.folder === 'inbox' && !state.labelId && !state.search) {
+        const res = await api('/api/messages?folder=inbox').catch(() => null);
+        if (res?.messages) state.messages = res.messages;
+        render();
+      } else {
+        syncBadgesInDom();
+      }
+    }
+  } catch {
+  } finally {
+    pulseInFlight = false;
+  }
+}
+
+function startMailPoller() {
+  if (mailPulseTimer) clearInterval(mailPulseTimer);
+  mailPulseTimer = setInterval(pollMailPulse, 5000);
+  if (!pollerBound) {
+    pollerBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && state.user) pollMailPulse();
+    });
+    window.addEventListener('focus', () => {
+      if (state.user) pollMailPulse();
+    });
+  }
+}
+
+function stopMailPoller() {
+  if (mailPulseTimer) {
+    clearInterval(mailPulseTimer);
+    mailPulseTimer = null;
+  }
+}
+
+async function openNotifications() {
+  state.notifOpen = true;
+  render();
+  try {
+    const res = await api('/api/notifications');
+    state.notifications = res.notifications || [];
+    state.unreadNotifications = Number(res.unread_count || 0);
+    render();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
 
 function cleanPastedHtml(raw) {
   let html = String(raw || '');
@@ -269,9 +427,13 @@ async function boot() {
     state.brand = data.brand;
     state.mailboxes = data.mailboxes || [];
     state.counts = data.counts || {};
+    state.unreadNotifications = Number(data.unread_notifications || 0);
+    state.latestInboxId = Number(data.latest_inbox_id || 0);
     state.labels = data.labels || [];
     state.storage = data.storage || state.storage;
     if (data.preferences?.theme) applyTheme(data.preferences.theme);
+    updateDocumentTitle();
+    startMailPoller();
     state.ready = true;
     const initialPath = location.pathname;
     if (initialPath.startsWith('/admin') && state.user.can_admin) {
@@ -300,8 +462,11 @@ async function refreshInit() {
   const data = await api('/api/init');
   state.user = data.user;
   state.counts = data.counts || {};
+  state.unreadNotifications = Number(data.unread_notifications || 0);
+  if (data.latest_inbox_id !== undefined) state.latestInboxId = Number(data.latest_inbox_id || 0);
   state.labels = data.labels || [];
   state.storage = data.storage || state.storage;
+  updateDocumentTitle();
 }
 
 async function loadFolder(folder, labelId = null) {
@@ -477,7 +642,13 @@ function renderSidebar() {
         ${ICONS.plus} Soạn thư mới
       </button>
 
-      ${navBtn('folder:inbox', 'Hộp thư đến', ICONS.mail, 'unread_inbox', state.view === 'mail' && !state.labelId && state.folder === 'inbox')}
+      <button class="nav-item ${state.view === 'mail' && !state.labelId && state.folder === 'inbox' ? 'active' : ''}" data-nav="folder:inbox">
+        ${ICONS.mail}<span>Hộp thư đến</span>
+        <span class="count-group">
+          ${state.counts.unread_inbox ? `<span class="count count-unread" title="Thư chưa đọc">${state.counts.unread_inbox}</span>` : ''}
+          <span class="count" title="Tổng số thư trong Hộp thư đến">${Number(state.counts.inbox || 0)}</span>
+        </span>
+      </button>
       ${navBtn('folder:starred', 'Có gắn sao', ICONS.star, 'starred', state.view === 'mail' && !state.labelId && state.folder === 'starred')}
       ${navBtn('folder:sent', 'Đã gửi', ICONS.send, 'sent', state.view === 'mail' && !state.labelId && state.folder === 'sent')}
       ${navBtn('folder:drafts', 'Thư nháp', ICONS.draft, 'drafts', state.view === 'mail' && !state.labelId && state.folder === 'drafts')}
@@ -645,8 +816,21 @@ function renderMailView() {
     <div class="mail-layout ${state.selectedMessage ? 'has-selection' : ''}">
       <section class="mail-list">
         <div class="list-head">
-          <span>${esc(title)}</span>
-          <button class="btn btn-sm btn-outline" id="btn-refresh-list" title="Làm mới">${ICONS.refresh}</button>
+          <div class="list-head-left">
+            <span class="list-head-title">${esc(title)}</span>
+            ${
+              !state.labelId && state.folder === 'inbox'
+                ? `<span class="inbox-pill" title="Tổng số thư tại Hộp thư đến">Tổng ${Number(state.counts.inbox || 0)} thư</span>
+                   ${Number(state.counts.unread_inbox || 0) > 0
+                     ? `<span class="inbox-pill inbox-pill-unread">${Number(state.counts.unread_inbox)} chưa đọc</span>`
+                     : `<span class="inbox-pill">Đã đọc hết</span>`}`
+                : `<span class="inbox-pill">${state.folder === 'drafts' ? state.drafts.length : state.messages.length} thư</span>`
+            }
+          </div>
+          <div class="list-head-right">
+            <span class="live-dot" title="Tự động kiểm tra thư mới mỗi 5 giây"><span>Trực tuyến</span></span>
+            <button class="btn btn-sm btn-outline" id="btn-refresh-list" title="Làm mới ngay">${ICONS.refresh}</button>
+          </div>
         </div>
         ${listHtml}
       </section>
@@ -1402,6 +1586,80 @@ function renderAdminEditModal() {
     </div>`;
 }
 
+function renderNotifModal() {
+  if (!state.notifOpen) return '';
+  const perm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+  const permHtml =
+    perm === 'granted'
+      ? `<span class="badge badge-ok">Đã bật thông báo trên thiết bị</span>`
+      : perm === 'denied'
+      ? `<span class="badge badge-warn">Trình duyệt đang chặn thông báo (bật lại trong Cài đặt trang web)</span>`
+      : perm === 'default'
+      ? `<button type="button" class="btn btn-sm btn-primary" id="btn-enable-push">Bật thông báo điện thoại / trình duyệt</button>`
+      : `<span class="badge">Thiết bị chỉ hỗ trợ thông báo trong ứng dụng</span>`;
+
+  return `
+    <div class="modal-backdrop" id="notif-backdrop">
+      <div class="modal" style="max-width:520px;">
+        <div class="modal-head">
+          <h3>Thông báo hộp thư (${state.unreadNotifications} chưa đọc)</h3>
+          <button class="btn btn-sm btn-outline" type="button" id="notif-close">${ICONS.close}</button>
+        </div>
+        <div class="notif-banner">
+          <div>${permHtml}</div>
+          ${state.unreadNotifications > 0 ? `<button type="button" class="btn btn-sm btn-outline" id="btn-notif-read-all">Đánh dấu đã đọc tất cả</button>` : ''}
+        </div>
+        <div class="notif-list">
+          ${
+            state.notifications.length
+              ? state.notifications
+                  .map(
+                    n => `
+                <div class="notif-item ${n.is_read ? '' : 'unread'}" data-notif-id="${n.id}">
+                  <span class="notif-dot"></span>
+                  <div class="notif-content">
+                    <div class="notif-title">${esc(n.title)}</div>
+                    ${n.body ? `<div class="notif-body">${esc(n.body)}</div>` : ''}
+                    <div class="notif-time">${fmtDate(n.created_at)}</div>
+                  </div>
+                </div>`
+                  )
+                  .join('')
+              : '<div class="empty-pane" style="padding:28px;"><p>Chưa có thông báo nào.</p></div>'
+          }
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderMobileBottomNav() {
+  const unread = Number(state.counts.unread_inbox || 0);
+  return `
+    <nav class="mobile-bottom-nav" aria-label="Điều hướng nhanh">
+      <button type="button" class="mbn-btn ${state.view === 'mail' && state.folder === 'inbox' && !state.labelId ? 'active' : ''}" data-nav="folder:inbox">
+        ${ICONS.mail}
+        <span>Hộp thư</span>
+        ${unread > 0 ? `<span class="mbn-badge">${unread > 99 ? '99+' : unread}</span>` : ''}
+      </button>
+      <button type="button" class="mbn-btn ${state.view === 'mail' && state.folder === 'sent' ? 'active' : ''}" data-nav="folder:sent">
+        ${ICONS.send}
+        <span>Đã gửi</span>
+      </button>
+      <button type="button" class="mbn-btn mbn-compose" id="btn-mobile-compose">
+        ${ICONS.plus}
+        <span>Soạn thư</span>
+      </button>
+      <button type="button" class="mbn-btn ${state.view === 'contacts' ? 'active' : ''}" data-nav="view:contacts">
+        ${ICONS.contacts}
+        <span>Danh bạ</span>
+      </button>
+      <button type="button" class="mbn-btn ${state.view === 'settings' ? 'active' : ''}" data-nav="view:settings">
+        ${ICONS.settings}
+        <span>Cài đặt</span>
+      </button>
+    </nav>`;
+}
+
 function renderApp() {
   let contentHtml = '';
   if (state.view === 'mail') contentHtml = renderMailView();
@@ -1415,12 +1673,16 @@ function renderApp() {
       ${renderSidebar()}
       <div class="main">
         <header class="topbar">
-          <button class="btn btn-outline btn-sm menu-btn" id="btn-menu">${ICONS.menu}</button>
+          <button class="btn btn-outline btn-sm menu-btn" id="btn-menu" aria-label="Mở danh mục">${ICONS.menu}</button>
           <div class="search-wrap">
             ${ICONS.search}
-            <input class="input" id="search-input" value="${esc(state.search)}" placeholder="Tìm kiếm thư theo tiêu đề, người gửi, nội dung...">
+            <input class="input" id="search-input" value="${esc(state.search)}" placeholder="Tìm kiếm thư...">
           </div>
           <div class="top-actions">
+            <button class="btn btn-sm btn-outline bell-btn" id="btn-notif-bell" title="Thông báo">
+              ${ICONS.bell}
+              ${state.unreadNotifications > 0 ? `<span class="bell-badge">${state.unreadNotifications > 99 ? '99+' : state.unreadNotifications}</span>` : ''}
+            </button>
             <button class="btn btn-sm btn-outline" id="btn-theme" title="Đổi giao diện Sáng / Tối">${ICONS.sun}</button>
             <div class="user-chip">
               <strong>${esc(state.user.display_name)}</strong>
@@ -1432,7 +1694,8 @@ function renderApp() {
         <main class="content">${contentHtml}</main>
       </div>
     </div>
-    ${renderComposeModal()}${renderAdminEditModal()}${renderOnboardingModal()}`;
+    ${renderMobileBottomNav()}
+    ${renderNotifModal()}${renderComposeModal()}${renderAdminEditModal()}${renderOnboardingModal()}`;
 }
 
 function render() {
@@ -1507,12 +1770,60 @@ function bindEvents() {
   });
 
   document.getElementById('btn-logout')?.addEventListener('click', async () => {
+    stopMailPoller();
     await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
     state.user = null;
+    document.title = 'Thư điện tử Nhà Hán Ngữ';
     render();
   });
 
   document.getElementById('btn-compose')?.addEventListener('click', () => openCompose());
+  document.getElementById('btn-mobile-compose')?.addEventListener('click', () => openCompose());
+
+  document.getElementById('btn-notif-bell')?.addEventListener('click', () => openNotifications());
+  document.getElementById('notif-close')?.addEventListener('click', () => {
+    state.notifOpen = false;
+    render();
+  });
+  document.getElementById('notif-backdrop')?.addEventListener('click', e => {
+    if (e.target.id === 'notif-backdrop') {
+      state.notifOpen = false;
+      render();
+    }
+  });
+  document.getElementById('btn-enable-push')?.addEventListener('click', async () => {
+    if (typeof Notification === 'undefined') return;
+    try {
+      const res = await Notification.requestPermission();
+      if (res === 'granted') {
+        toast('Đã bật thông báo thư mới trên thiết bị.', 'ok');
+        playNotifChime();
+      } else {
+        toast('Bạn đã từ chối quyền thông báo trên trình duyệt.', 'err');
+      }
+      render();
+    } catch {}
+  });
+  document.getElementById('btn-notif-read-all')?.addEventListener('click', async () => {
+    try {
+      await api('/api/notifications/read-all', { method: 'POST' });
+      state.notifications = state.notifications.map(n => ({ ...n, is_read: 1 }));
+      state.unreadNotifications = 0;
+      render();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  document.querySelectorAll('[data-notif-id]').forEach(item => {
+    item.addEventListener('click', async () => {
+      const nid = Number(item.getAttribute('data-notif-id'));
+      api(`/api/notifications/${nid}/read`, { method: 'POST' }).catch(() => {});
+      state.notifications = state.notifications.map(n => (n.id === nid ? { ...n, is_read: 1 } : n));
+      state.unreadNotifications = state.notifications.filter(n => !n.is_read).length;
+      state.notifOpen = false;
+      await loadFolder('inbox');
+    });
+  });
 
   document.querySelectorAll('[data-nav]').forEach(btn => {
     btn.addEventListener('click', async () => {
